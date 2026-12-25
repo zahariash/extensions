@@ -4,6 +4,7 @@
 #include <array>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <queue>
 
 #include "binder/binder.h"
@@ -348,20 +349,20 @@ public:
     explicit MatchTermsVertexCompute(matched_terms_t& resTerms,
         std::vector<VCQueryTerm>& queryTerms,
         std::shared_ptr<std::mutex> resTermsMutex = std::make_shared<std::mutex>())
-        : resTerms{resTerms}, queryTerms{queryTerms}, resTermsMutex{std::move(resTermsMutex)} {}
+        : resTerms{resTerms}, queryTerms{queryTerms}, resTermsMutex{std::move(resTermsMutex)} {
+        for (auto& queryTerm : queryTerms) {
+            ranges.push_back(getRange(queryTerm));
+        }
+    }
+    MatchTermsVertexCompute(const MatchTermsVertexCompute& other) = default;
+
     void vertexCompute(const graph::VertexScanState::Chunk& chunk) override {
         auto terms = chunk.getProperties<string_t>(0);
         auto dfs = chunk.getProperties<uint64_t>(1);
         auto nodeIds = chunk.getNodeIDs();
         for (auto idx = 0u; idx < queryTerms.size(); idx++) {
-            auto& queryTerm = queryTerms[idx];
-            // queryTerm.index() is 0 for string, 1 for unique_ptr<RE2>
             for (auto i = 0u; i < chunk.size(); ++i) {
-                const auto matches =
-                    queryTerm.index() == 0 ?
-                        std::get<0>(queryTerm) == terms[i].getAsString() :
-                        RE2::FullMatch(terms[i].getAsString(), *std::get<1>(queryTerm));
-                if (matches) {
+                if (matches(idx, terms[i].getAsStringView())) {
                     std::lock_guard guard{*resTermsMutex};
                     auto& matchedTerm = resTerms[nodeIds[i].offset];
                     matchedTerm.df = dfs[i];
@@ -371,12 +372,43 @@ public:
         }
     }
     std::unique_ptr<VertexCompute> copy() override {
-        return std::make_unique<MatchTermsVertexCompute>(resTerms, queryTerms, resTermsMutex);
+        return std::make_unique<MatchTermsVertexCompute>(*this);
+    }
+
+private:
+    // Every term that matches lies between min and max.
+    struct TermRange {
+        std::string min;
+        std::string max;
+    };
+
+    static std::optional<TermRange> getRange(const VCQueryTerm& queryTerm) {
+        static constexpr int MAX_BOUND_LENGTH = 16;
+        TermRange range;
+        if (queryTerm.index() == 0 ||
+            !std::get<1>(queryTerm)->PossibleMatchRange(&range.min, &range.max, MAX_BOUND_LENGTH)) {
+            return std::nullopt;
+        }
+        return range;
+    }
+
+    bool matches(idx_t idx, std::string_view term) const {
+        auto& queryTerm = queryTerms[idx];
+        // queryTerm.index() is 0 for string, 1 for unique_ptr<RE2>
+        if (queryTerm.index() == 0) {
+            return std::get<0>(queryTerm) == term;
+        }
+        auto& range = ranges[idx];
+        if (range && (term < range->min || term > range->max)) {
+            return false;
+        }
+        return RE2::FullMatch(term, *std::get<1>(queryTerm));
     }
 
 private:
     matched_terms_t& resTerms;
     std::vector<VCQueryTerm>& queryTerms;
+    std::vector<std::optional<TermRange>> ranges;
     std::shared_ptr<std::mutex> resTermsMutex;
 };
 

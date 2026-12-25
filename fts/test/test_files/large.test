@@ -56,3 +56,30 @@
 ---- 2
 4
 5
+
+-CASE WildcardPrefixes
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE SEQUENCE ids;
+---- ok
+-STATEMENT UNWIND ['counterrevolutionaries', 'counterrevolutionary', 'counterrevolt', 'żółty', 'żółw', 'zolty', 'count'] AS w CREATE (:Doc {id: nextval('ids'), body: w});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], stemmer := 'none');
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'counterrevolutionar*') RETURN node.body;
+---- 2
+counterrevolutionaries
+counterrevolutionary
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'żół*') RETURN count(*);
+---- 1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '*olt') RETURN node.body;
+---- 1
+counterrevolt
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'count*') RETURN count(*);
+---- 1
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'c?unt') RETURN node.body;
+---- 1
+count
