@@ -57,6 +57,34 @@
 4
 5
 
+# Documents a COPY adds share terms with each other and with the ones in the index.
+-CASE CopyIntoIndexMatchesNewIndex
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, title STRING, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 0, title: 'graph', body: 'the graph stores nodes'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'added', ['title', 'body']);
+---- ok
+-STATEMENT COPY Doc FROM (UNWIND range(1, 300) AS i RETURN i, CASE WHEN i % 3 = 0 THEN NULL ELSE 'graph' END, 'the word' + CAST(i % 7 AS STRING) + ' nodes nodes term' + CASE WHEN i % 5 = 0 THEN 'x' ELSE 'y' END);
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'fresh', ['title', 'body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'added', 'graph nodes termx') WITH node.id AS id, score AS s CALL QUERY_FTS_INDEX('Doc', 'fresh', 'graph nodes termx') WHERE node.id = id RETURN count(*), max(abs(score - s)) < 0.000001;
+---- 1
+301|True
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'fresh', 'the') RETURN count(*);
+---- 1
+0
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'added', 'termx') RETURN count(*);
+---- 1
+60
+-STATEMENT MATCH (d:Doc) WHERE d.id > 0 DELETE d;
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'added', 'graph nodes termx') RETURN node.id;
+---- 1
+0
+
 -CASE WildcardPrefixes
 -LOAD_DYNAMIC_EXTENSION fts
 -STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
