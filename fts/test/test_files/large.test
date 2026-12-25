@@ -1,0 +1,58 @@
+-DATASET CSV empty
+
+--
+
+# Enough hits to score them on several threads; the transaction's own document counts too.
+-CASE SearchSeesUncommittedDocument
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT COPY Doc FROM (UNWIND range(1, 25000) AS i RETURN i, CASE WHEN i % 2 = 0 THEN 'graph' ELSE 'graph database' END);
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph') RETURN count(*), min(node.id), max(node.id);
+---- 1
+25000|1|25000
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph database', conjunctive := true) RETURN count(*);
+---- 1
+12500
+# The best documents all have the same score and are found by several threads.
+-STATEMENT MATCH (d:Doc) WHERE d.body = 'graph database' WITH d ORDER BY offset(id(d)) LIMIT 100 WITH collect(d.id) AS first CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph database', top := 100) WHERE node.id IN first RETURN count(*);
+---- 1
+100
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:Doc {id: 0, body: 'graph graph graph'});
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph') RETURN count(*), min(node.id), max(node.id);
+---- 1
+25001|0|25000
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph', top := 1) RETURN node.id;
+---- 1
+0
+# Two terms, so the postings have to be sorted by document.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph database') WHERE node.id = 0 RETURN count(*);
+---- 1
+1
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph database', conjunctive := true) RETURN count(*);
+---- 1
+12500
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph') RETURN count(*), min(node.id), max(node.id);
+---- 1
+25000|1|25000
+
+-CASE TopPrefersEarlierDocument
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT UNWIND [5, 4, 3, 2, 1] AS i CREATE (:Doc {id: i, body: 'graph'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph', top := 2) RETURN node.id;
+---- 2
+4
+5
