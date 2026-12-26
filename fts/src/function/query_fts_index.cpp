@@ -415,6 +415,24 @@ private:
 static constexpr char SCORE_PROP_NAME[] = "score";
 static constexpr char DOC_FREQUENCY_PROP_NAME[] = "df";
 static constexpr char TERM_FREQUENCY_PROP_NAME[] = "tf";
+static std::string wildcardToRegex(const std::string& wildcard) {
+    std::string regex;
+    for (auto start = 0u; start < wildcard.size();) {
+        if (wildcard[start] == '*') {
+            regex += ".*";
+            start++;
+        } else if (wildcard[start] == '?') {
+            regex += ".";
+            start++;
+        } else {
+            auto end = std::min(wildcard.find_first_of("*?", start), wildcard.size());
+            regex += RE2::QuoteMeta(wildcard.substr(start, end - start));
+            start = end;
+        }
+    }
+    return regex;
+}
+
 static matched_terms_t getMatchedTerms(main::ClientContext& context,
     processor::ExecutionContext* executionContext, graph::Graph* graph,
     catalog::TableCatalogEntry* termsEntry, std::vector<std::string>& queryTerms) {
@@ -443,11 +461,9 @@ static matched_terms_t getMatchedTerms(main::ClientContext& context,
     for (auto& queryTerm : queryTerms) {
         bool checkWc = FTSUtils::hasWildcardPattern(queryTerm);
         if (checkWc) {
-            RE2::GlobalReplace(&queryTerm, "\\*", ".*");
-            RE2::GlobalReplace(&queryTerm, "\\?", ".");
             hasWildcardQueryTerm = true;
             vcQueryTerms.emplace_back(std::in_place_type<std::unique_ptr<RE2>>,
-                std::make_unique<RE2>(queryTerm));
+                std::make_unique<RE2>(wildcardToRegex(queryTerm)));
         } else {
             vcQueryTerms.emplace_back(std::in_place_type<std::string>, queryTerm);
         }
