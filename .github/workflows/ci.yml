@@ -1,469 +1,56 @@
+# TEMPORARY: fts and vector tests on more platforms. Not for merging.
 name: CI
-
 on:
   workflow_dispatch:
-  pull_request:
-    branches:
-      - main
-  push:
-    branches:
-      - main
-
 permissions:
-  actions: read
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
-env:
-  # pg_client requires libpq (PostgreSQL) at build time and a running
-  # PostgreSQL instance at test time (provided by run_pgembed_fixture.py).
-  EXTENSION_LIST: adbc;azure;delta;duckdb;ducklake;fts;httpfs;iceberg;json;llm;neo4j;pg_client;postgres;sqlite;unity_catalog;vector;algo;gql;lance
-
 jobs:
-  # ─────────────────────────────────────────────────────────────────
-  # Resolve the latest successful ladybug build-and-deploy run and
-  # download prebuilt liblbug + CLI artifacts.  Runs on the host
-  # runner (no container) so gh CLI is available natively.
-  # ─────────────────────────────────────────────────────────────────
-  resolve-run:
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-    outputs:
-      run-id: ${{ steps.resolve.outputs.run-id }}
-    steps:
-      - name: Resolve latest successful build-and-deploy run
-        id: resolve
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          RUN_ID="$(
-            curl -fsSL \
-              -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/LadybugDB/ladybug/actions/workflows/build-and-deploy.yml/runs?branch=main&status=success&per_page=1" \
-            | python3 -c 'import json,sys; data=json.load(sys.stdin); runs=data.get("workflow_runs") or []; print(runs[0]["id"] if runs else "")'
-          )"
-
-          if [ -z "$RUN_ID" ]; then
-            echo "Could not find a successful LadybugDB/ladybug build-and-deploy run." >&2
-            exit 1
-          fi
-
-          echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"
-
-      - name: Download prebuilt liblbug and CLI
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p prebuilt
-
-          # 1) Shared library + headers
-          gh run download "${{ steps.resolve.outputs.run-id }}" \
-            --repo LadybugDB/ladybug \
-            --name "liblbug-linux-x86_64" \
-            --dir prebuilt
-
-          # 2) CLI binary
-          gh run download "${{ steps.resolve.outputs.run-id }}" \
-            --repo LadybugDB/ladybug \
-            --name "lbug_cli-linux-x86_64" \
-            --dir prebuilt
-
-          ls -la prebuilt/
-
-      - name: Upload prebuilt artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: lbug-prebuilts
-          path: prebuilt/*
-          retention-days: 1
-
-  # ─────────────────────────────────────────────────────────────────
-  # Build all extensions inside the manylinux container (glibc compat)
-  # and run the extension integration tests.
-  # ─────────────────────────────────────────────────────────────────
-  build-and-test:
-    needs: resolve-run
+  platform:
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          # ── Linux ────────────────────────────────────────────────
-          - os: ubuntu-latest
-            os_name: linux
-            arch: x86_64
-            container: quay.io/pypa/manylinux_2_28_x86_64
-          # - os: ubuntu-24.04-arm
-          #   os_name: linux
-          #   arch: aarch64
-          #   container: quay.io/pypa/manylinux_2_28_aarch64
-
-          # ── macOS ────────────────────────────────────────────────
-          # - os: macos-latest
-          #   os_name: osx
-          #   arch: arm64
-          # - os: macos-15-intel
-          #   os_name: osx
-          #   arch: x86_64
-
-          # ── Windows ──────────────────────────────────────────────
-          # - os: windows-2022
-          #   os_name: win
-          #   arch: x86_64
-
+        os: [ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-2022]
     runs-on: ${{ matrix.os }}
-    container: ${{ matrix.container }}
-
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
     steps:
-      # ── Source checkouts ──────────────────────────────────────────
-      - name: Checkout ladybug
-        uses: actions/checkout@v4
-        with:
-          repository: LadybugDB/ladybug
-          fetch-depth: 1
-          path: ladybug
-
-      # The following three checkouts place the sub-repos directly into
-      # the ladybug tree at the same paths the in-tree submodules would
-      # occupy — no symlinks, no path gymnastics.
-      - name: Checkout extension into ladybug/extension
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          path: ladybug/extension
-
-      - name: Checkout dataset into ladybug/dataset
-        uses: actions/checkout@v4
-        with:
-          repository: LadybugDB/dataset
-          fetch-depth: 1
-          path: ladybug/dataset
-
-      - name: Checkout benchmark into ladybug/benchmark
-        uses: actions/checkout@v4
-        with:
-          repository: LadybugDB/benchmarks
-          fetch-depth: 1
-          path: ladybug/benchmark
-
-      - name: Mark workspace safe for git (Linux container)
-        if: runner.os == 'Linux'
-        run: git config --global --add safe.directory '*'
-
-      # ── Compute platform variables ───────────────────────────
-      # Derive DuckDB download params and ladybug artifact arch from
-      # runner.os / runner.arch instead of cluttering the matrix.
-      - name: Compute platform variables
+      - uses: actions/checkout@v4
+        with: { repository: LadybugDB/ladybug, ref: 9329c3b76ecfdc3cf25fb4433c8cd36540c9b6dd, fetch-depth: 1 }
+      - uses: actions/checkout@v4
+        with: { path: extension, fetch-depth: 1 }
+      - uses: actions/checkout@v4
+        with: { repository: LadybugDB/dataset, path: dataset, fetch-depth: 1 }
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Tools
         run: |
-          # --- DuckDB archive ---
-          case "${{ runner.os }}" in
-            Linux)
-              echo "DUCKDB_LIB=libduckdb.so" >> "$GITHUB_ENV"
-              case "${{ runner.arch }}" in
-                X64)   echo "DUCKDB_ARCH=linux-amd64"  >> "$GITHUB_ENV" ;;
-                ARM64) echo "DUCKDB_ARCH=linux-arm64"  >> "$GITHUB_ENV" ;;
-              esac
-              ;;
-            macOS)
-              echo "DUCKDB_LIB=libduckdb.dylib" >> "$GITHUB_ENV"
-              case "${{ runner.arch }}" in
-                X64|AMD64) echo "DUCKDB_ARCH=osx-amd64" >> "$GITHUB_ENV" ;;
-                ARM64)     echo "DUCKDB_ARCH=osx-arm64"  >> "$GITHUB_ENV" ;;
-              esac
-              ;;
-            Windows)
-              echo "DUCKDB_LIB=duckdb.dll" >> "$GITHUB_ENV"
-              case "${{ runner.arch }}" in
-                X64|AMD64) echo "DUCKDB_ARCH=windows-amd64" >> "$GITHUB_ENV" ;;
-                ARM64)     echo "DUCKDB_ARCH=windows-arm64" >> "$GITHUB_ENV" ;;
-              esac
-              ;;
-          esac
-
-          # Pinned: 2.0.0 renamed release assets (libduckdb-*.zip ->
-          # duckdb-shared-libs-*.tar.gz) and dropped the amalgamated
-          # duckdb.hpp, whose headers now come from a source checkout.
-          echo "DUCKDB_VERSION=v2.0.0" >> "$GITHUB_ENV"
-
-          # --- Ladybug artifact arch (maps runner arch to release names) ---
-          case "${{ runner.arch }}" in
-            X64|AMD64) echo "LBUG_ARTIFACT_ARCH=x86_64"  >> "$GITHUB_ENV" ;;
-            ARM64)     echo "LBUG_ARTIFACT_ARCH=aarch64" >> "$GITHUB_ENV" ;;
-          esac
-
-          # --- Upstream run ID for prebuilt artifacts — echoed by resolve job ---
-          echo "LBUG_PRECOMPILED_RUN_ID=${{ needs.resolve-run.outputs.run-id }}" >> "$GITHUB_ENV"
-
-      - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: extension-ci-${{ runner.os }}-${{ runner.arch }}-${{ github.ref }}
-          max-size: 2G
-          create-symlink: true
-          restore-keys: |
-            extension-ci-${{ runner.os }}-${{ runner.arch }}-refs/heads/main
-            extension-ci-${{ runner.os }}-${{ runner.arch }}-
-
-      # ── Build dependencies ────────────────────────────────────────
-      - name: Install build dependencies (Linux)
-        if: runner.os == 'Linux'
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -yq ninja-build; fi
+          if [ "$RUNNER_OS" = macOS ]; then brew install ninja || true; fi
+          cmake --version; ninja --version
+      - name: Configure
         run: |
-          dnf install -y 'dnf-command(config-manager)'
-          dnf config-manager --set-enabled powertools
-          dnf install -y cmake ninja-build python3 python3-pip git wget unzip \
-            gcc-toolset-13 openssl3 openssl3-devel pkg-config \
-            libpq libpq-devel libomp-devel
-          # Arrow 26 for libarrow.so.2600: the icebug 13.5 prebuilt vendored by
-          # extension/algo needs the 2600 SONAME, which conda-forge (pixi)
-          # does not ship yet. Pin to 26.* so Arrow 27 cannot slip in silently;
-          # the assertion below fails loudly if the repo stops serving 26.
-          # (Arrow RPMs have a GPG key mismatch, so we use --nogpgcheck.)
-          dnf install -y https://apache.jfrog.io/artifactory/arrow/centos/$(cut -d: -f5 /etc/system-release-cpe)/apache-arrow-release-latest.rpm
-          dnf install -y --nogpgcheck --enablerepo=epel 'arrow-devel-26*'
-          test -e /usr/lib64/libarrow.so.2600
-          ldconfig -p | grep -q 'libarrow.so.2600'
-
-      # The lance extension builds a native reader (lance_ladybug_ffi) via
-      # Cargo. The manylinux container ships no Rust toolchain and no
-      # protoc (needed by prost-build through lance-core), so install both
-      # here before the CMake configure step.
-      - name: Install Rust toolchain and protoc (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -e
-          if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal --default-toolchain stable
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cargo --version
-          # CMake maps matrix.arch to the Rust target triple; make sure the
-          # matching std target is installed (default toolchain already
-          # carries the native triple).
-          case "${{ matrix.arch }}" in
-            x86_64) rustup target add x86_64-unknown-linux-gnu ;;
-            aarch64|arm64) rustup target add aarch64-unknown-linux-gnu ;;
-          esac
-          if ! command -v protoc >/dev/null 2>&1; then
-            if ! dnf install -y protobuf-compiler; then
-              # Fallback: official protoc release (covers repos without the
-              # compiler package).
-              PROTOC_VERSION="29.3"
-              case "${{ matrix.arch }}" in
-                x86_64) PROTOC_ARCH="x86_64" ;;
-                aarch64|arm64) PROTOC_ARCH="aarch_64" ;;
-              esac
-              curl -LsSf -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${PROTOC_ARCH}.zip"
-              unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
-              rm -f /tmp/protoc.zip
-            fi
-          fi
-          protoc --version
-
-      - name: Shim libomp.so.5 -> installed libomp (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -e
-          # Icebug links against libomp.so.5, but the
-          # libomp-devel package in manylinux_2_28 ships a version-numbered
-          # SONAME that changes between LLVM releases.  Resolve whichever
-          # libomp is actually installed and alias it to libomp.so.5 so the
-          # loader/linker can find it regardless of the LLVM version.
-          if [ ! -e /lib64/libomp.so.5 ]; then
-            # Highest versioned libomp.so.* wins; fall back to the unversioned one.
-            SRC="$(ls /lib64/libomp.so.* 2>/dev/null | sort -V | tail -n 1)"
-            [ -n "$SRC" ] || SRC=/lib64/libomp.so
-            if [ -e "$SRC" ]; then
-              ln -s "$(basename "$SRC")" /lib64/libomp.so.5
-              ldconfig
-            else
-              echo "WARNING: no libomp runtime found to alias to libomp.so.5" >&2
-            fi
-          fi
-          ldconfig -p | grep libomp || true
-
-      - name: Install uv
-        working-directory: ladybug
-        run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          uv venv --python 3.14
-
-      - name: Install test Python dependencies
-        working-directory: ladybug
-        run: |
-          uv pip install duckdb rangehttpserver requests
-
-      # ── Setup pixi + ADBC runtime ───────────────────────────
-      # The ADBC extension requires libadbc-driver-manager and libarrow,
-      # which the ladybug repo's pixi.toml pins to conda-forge (still Arrow 25).
-      # On Linux the algo extension additionally needs the system Arrow 26
-      # (libarrow.so.2600, required by the vendored icebug 13.5 prebuilt),
-      # installed above and selected via -DArrow_ROOT=/usr at configure time.
-      # These are needed both to *build* the extensions and to run their tests.
-      - name: Setup pixi
-        if: runner.os != 'Windows'
-        uses: prefix-dev/setup-pixi@v0.9.4
-        with:
-          pixi-version: v0.68.1
-          working-directory: ladybug
-          cache: false
-          activate-environment: true
-
-      - name: Configure ADBC runtime
+          if [ "$RUNNER_OS" = Windows ]; then export CC=cl CXX=cl; fi
+          cmake -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_EXTENSIONS="fts;vector" -DBUILD_EXTENSION_TESTS=TRUE -DBUILD_TESTS=TRUE -DBUILD_SHELL=FALSE .
+      - name: Build extensions
+        run: cmake --build build/release --target lbug_fts_extension lbug_vector_extension
+      - name: Distance kernel, correctness and speed
         if: runner.os != 'Windows'
         run: |
-          curl -LsSf https://dbc.columnar.tech/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          "$HOME/.local/bin/dbc" install --level user duckdb || true
-
-      # ── Install DuckDB ────────────────────────────────────────────
-      - name: Install DuckDB (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          wget "https://github.com/duckdb/duckdb/releases/download/${{ env.DUCKDB_VERSION }}/duckdb-shared-libs-${{ env.DUCKDB_ARCH }}.tar.gz"
-          mkdir -p duckdb && tar xzf "duckdb-shared-libs-${{ env.DUCKDB_ARCH }}.tar.gz" -C duckdb
-          # 2.0.0 dropped the amalgamated duckdb.hpp from release assets;
-          # fetch the C++ headers from source (C headers there are identical
-          # to the ones shipped in the tarball - verified by diff).
-          git clone -c advice.detachedHead=false --filter=blob:none --sparse --depth 1 --branch "${{ env.DUCKDB_VERSION }}" https://github.com/duckdb/duckdb duckdb-src
-          git -C duckdb-src sparse-checkout set src/include
-          cp -r duckdb-src/src/include/. duckdb/
-          cp duckdb/duckdb*.h duckdb/duckdb.hpp /usr/local/include/
-          cp -r duckdb/duckdb /usr/local/include/
-          cp duckdb/${{ env.DUCKDB_LIB }} /usr/local/lib/
-          ldconfig
-          # CMake config so find_package(DuckDB) works
-          mkdir -p /usr/local/lib/cmake/DuckDB
-          tee /usr/local/lib/cmake/DuckDB/DuckDBConfig.cmake > /dev/null << 'CMEOF'
-          if(NOT TARGET DuckDB::duckdb)
-            add_library(DuckDB::duckdb SHARED IMPORTED)
-            set_target_properties(DuckDB::duckdb PROPERTIES
-              INTERFACE_INCLUDE_DIRECTORIES "/usr/local/include"
-              IMPORTED_LOCATION "/usr/local/lib/${{ env.DUCKDB_LIB }}"
-            )
-          endif()
-          set(DuckDB_LIBRARIES DuckDB::duckdb)
-          set(DuckDB_INCLUDE_DIRS "/usr/local/include")
-          set(DuckDB_FOUND TRUE)
-          CMEOF
-
-      # ── Download prebuilt liblbug + CLI from the resolve-run job ──
-      # The resolve-run job (runs on host runner, has gh CLI) downloaded
-      # and archived these; we extract them into the ladybug tree.
-      - name: Download prebuilt artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: lbug-prebuilts
-          path: prebuilt-tmp
-
-      - name: Extract prebuilt liblbug and CLI
-        run: |
-          cd prebuilt-tmp
-          mkdir -p "${{ github.workspace }}/ladybug/src/include"
-          mkdir -p "${{ github.workspace }}/ladybug/tools/shell"
-
-          # Shared library + headers
-          tar xzf "liblbug-linux-${{ env.LBUG_ARTIFACT_ARCH }}.tar.gz" -C "${{ github.workspace }}/ladybug/src/include/"
-          # CLI binary
-          tar xzf "lbug_cli-linux-${{ env.LBUG_ARTIFACT_ARCH }}.tar.gz" -C "${{ github.workspace }}/ladybug/tools/shell/"
-          chmod +x "${{ github.workspace }}/ladybug/tools/shell/lbug"
-
-      # ── Test fixtures (before the build, like minimal-linux-extension-test) ──
-      - name: Create ADBC DuckDB fixture
-        working-directory: ladybug
-        run: |
-          mkdir -p extension/adbc/test
-          uv run python - <<'PY'
-          import duckdb
-          con = duckdb.connect("extension/adbc/test/adbc.duckdb")
-          con.execute("CREATE OR REPLACE TABLE games(id BIGINT, title VARCHAR, score BIGINT)")
-          con.execute("""
-              INSERT INTO games VALUES
-              (1, 'Portal', 95),
-              (2, 'Celeste', 94),
-              (3, 'Hades', 93)
-          """)
-          con.close()
-          PY
-
-      # ── Build extensions, test infrastructure, and extension tests ──
-      # Single release build with ccache — replaces what was previously 3
-      # separate cmake invocations (extension-release + relwithdebinfo +
-      # extension-test-build).
-      - name: Build extensions and tests
-        working-directory: ladybug
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          source /opt/rh/gcc-toolset-13/enable
-          export CC=gcc
-          export CXX=g++
-          # On Linux, force find_package(Arrow) onto the system Arrow 26
-          # (libarrow.so.2600, required by the vendored icebug 13.5 prebuilt)
-          # instead of the pixi env's Arrow 25, which the root CMakeLists
-          # prepends to CMAKE_PREFIX_PATH. Scoped to Linux: macOS/Windows
-          # have no system Arrow at /usr.
-          ARROW_ROOT_FLAG=""
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            ARROW_ROOT_FLAG="-DArrow_ROOT=/usr"
-          fi
-          export EXTRA_CMAKE_FLAGS="\
-            -DOPENSSL_ROOT_DIR=/usr/lib64/openssl3 \
-            -DOPENSSL_INCLUDE_DIR=/usr/include/openssl3 \
-            -DOPENSSL_CRYPTO_LIBRARY=/usr/lib64/openssl3/libcrypto.so \
-            -DOPENSSL_SSL_LIBRARY=/usr/lib64/openssl3/libssl.so \
-            ${ARROW_ROOT_FLAG}"
-          cmake -B build/release \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_EXTENSIONS="${EXTENSION_LIST}" \
-            -DBUILD_EXTENSION_TESTS=TRUE \
-            -DBUILD_TESTS=TRUE \
-            -DBUILD_SHELL=TRUE \
-            -DENABLE_BACKTRACES=TRUE \
-            ${EXTRA_CMAKE_FLAGS} .
-          cmake --build build/release -j "$(nproc)"
-          cp build/release/tools/shell/lbug lbug.prod
-
-      # ── Test fixtures ─────────────────────────────────────────────
-      - name: Generate test dataset
-        working-directory: ladybug
-        run: uv run python3 scripts/generate-tinysnb.py release
-
-      - name: Start extension repo server (for remote-load tests)
-        working-directory: ladybug
-        run: |
-          uv run python3 scripts/setup-extension-repo.py &
-          sleep 3
-
-      # ── Run tests ─────────────────────────────────────────────────
-      # Runs both the e2e test runner (via pgembed Postgres fixture) and
-      # extension unit tests — matching what `make extension-test` does.
-      - name: Run extension tests
-        working-directory: ladybug
-        env:
-          E2E_TEST_FILES_DIRECTORY: extension
-        run: |
-          source /opt/rh/gcc-toolset-13/enable
-          cp lbug.prod build/release/tools/shell/lbug
-          uv run --python 3.12 python3 scripts/run_pgembed_fixture.py -- \
-            ctest --test-dir build/release/test/runner --output-on-failure -j 1 --exclude-regex "" && \
-          ctest --test-dir build/release/extension --output-on-failure -j "$(nproc)" --exclude-regex ""
-
-      # ── Collect & upload artifacts ────────────────────────────────
-      - name: Collect built artifacts
-        working-directory: ladybug
-        run: python3 scripts/collect-extensions.py
-
-      - name: Upload built artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: lbug-extensions-${{ matrix.os_name }}-${{ matrix.arch }}
-          path: ladybug/extension-artifacts
+          echo '#include "../../src/common/exception/exception.cpp"' > extension/ci-tmp/stub.cpp
+          INC="-Isrc/include -Ibuild/release/src/include -Iextension/vector/src/include -isystem third_party/simsimd/include"; for d in third_party/*/include; do INC="$INC -I$d"; done
+          for t in test bench; do c++ -std=gnu++20 -O3 -DNDEBUG $INC extension/ci-tmp/kernel_$t.cpp extension/vector/src/index/float_distance.cpp extension/ci-tmp/stub.cpp $(find build/release -name 'libsimsimd.a') -o kernel_$t; ./kernel_$t; done
+      - name: Build tests
+        run: cmake --build build/release --target e2e_test vector_prepare_test
+      - name: Vector tests
+        if: always()
+        env: { E2E_TEST_FILES_DIRECTORY: extension/vector/test/test_files }
+        run: ./build/release/test/runner/e2e_test --gtest_filter="*"
+      - name: Vector parameter tests
+        if: always()
+        run: $(find build/release/extension -name 'vector_prepare_test*' -type f | grep -E 'test(\.exe)?$' | head -1)
+      - name: FTS tests
+        if: always()
+        env: { E2E_TEST_FILES_DIRECTORY: extension/fts/test/test_files }
+        run: ./build/release/test/runner/e2e_test --gtest_filter="*:-*show_loaded_extensions*"
