@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "common/data_chunk/data_chunk.h"
+#include "index/float_distance.h"
 #include "index/hnsw_index_utils.h"
 #include "processor/operator/base_partitioner_shared_state.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -80,6 +81,9 @@ public:
     virtual std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
         GetEmbeddingsScanState& scanState) const = 0;
 
+    // Asks the CPU to load an embedding that is compared soon.
+    virtual void prefetch(common::offset_t) const {}
+
     common::length_t getDimension() const { return info.getDimension(); }
     virtual metric_func_t getMetricFunction(MetricType metric) const;
     virtual std::unique_ptr<GetEmbeddingsScanState> constructScanState(
@@ -94,6 +98,8 @@ public:
     InMemEmbeddings(transaction::Transaction* transaction, common::ArrayTypeInfo typeInfo,
         common::table_id_t tableID, common::column_id_t columnID);
 
+    metric_func_t getMetricFunction(MetricType metric) const override;
+
     EmbeddingHandle getEmbedding(common::offset_t offset,
         GetEmbeddingsScanState& scanState) const override;
     std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
@@ -103,7 +109,15 @@ public:
         transaction::Transaction* transaction = nullptr) const override;
 
 private:
+    bool hasFloatViews() const {
+        return info.typeInfo.getChildType().getLogicalTypeID() == common::LogicalTypeID::FLOAT;
+    }
+    void initFloatViews();
+
+private:
     storage::CachedColumn* data;
+    // One per row if the vectors consist of floats. NULL vectors have no values.
+    std::vector<FloatEmbeddingView> floatViews;
 };
 
 class QuantizedInMemEmbeddings final : public HNSWIndexEmbeddings {
@@ -145,6 +159,7 @@ public:
     DELETE_BOTH_COPY(CachedQuantizedColumn);
 
     bool isNull(common::offset_t offset) const { return nullMask[offset] != 0; }
+    void prefetch(common::offset_t offset) const;
     const QuantizedEmbeddingView* getViews() const { return views.data(); }
     common::offset_t getNumNodes() const { return nullMask.size(); }
 
@@ -175,6 +190,7 @@ public:
     std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const override;
     metric_func_t getMetricFunction(MetricType metric) const override;
+    void prefetch(common::offset_t offset) const override;
 
 private:
     QuantizationType quantization;
