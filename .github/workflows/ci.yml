@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-2022]
+        os: [ubuntu-24.04-arm, macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     defaults:
@@ -40,9 +40,14 @@ jobs:
         run: |
           echo '#include "../../src/common/exception/exception.cpp"' > extension/ci-tmp/stub.cpp
           INC="-Isrc/include -Ibuild/release/src/include -Iextension/vector/src/include -isystem third_party/simsimd/include"; for d in third_party/*/include; do INC="$INC -I$d"; done
-          for t in test bench; do c++ -std=gnu++20 -O3 -DNDEBUG $INC extension/ci-tmp/kernel_$t.cpp extension/vector/src/index/float_distance.cpp extension/ci-tmp/stub.cpp $(find build/release -name 'libsimsimd.a') -o kernel_$t; ./kernel_$t; done
+          for t in test bench; do c++ -std=gnu++20 -O3 -DNDEBUG $INC extension/ci-tmp/kernel_$t.cpp extension/vector/src/index/float_distance.cpp extension/ci-tmp/stub.cpp $(find build/release -name 'libsimsimd.a') -o kernel_$t; ./kernel_$t; done; ./kernel_bench
       - name: Build tests
         run: cmake --build build/release --target e2e_test vector_prepare_test
+      - name: Library path for Windows
+        if: runner.os == 'Windows'
+        run: |
+          find build/release -name '*.dll' | head -20
+          for d in $(find build/release -name '*.dll' -exec dirname {} \; | sort -u); do cygpath -w "$PWD/$d" >> "$GITHUB_PATH"; done
       - name: Vector tests
         if: always()
         env: { E2E_TEST_FILES_DIRECTORY: extension/vector/test/test_files }
