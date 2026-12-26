@@ -167,6 +167,7 @@ std::vector<NodeWithDistance> InMemHNSWLayer::searchKNN(const EmbeddingHandle& q
         info.getDimension(), candidates, result);
 
     const auto ef = std::max(k, configuredEf);
+    std::vector<common::offset_t> nbrOffsets;
     while (!candidates.empty()) {
         auto [candidate, candidateDist] = candidates.top();
         // Break here if adding closestNode to result will exceed efs or not improve the results.
@@ -174,14 +175,20 @@ std::vector<NodeWithDistance> InMemHNSWLayer::searchKNN(const EmbeddingHandle& q
             break;
         }
         candidates.pop();
-        auto nbrOffsets = getNodeOffsets(graph->getNeighbors(candidate));
+        nbrOffsets.clear();
+        for (const auto nbrOffset : graph->getNeighbors(candidate)) {
+            if (nbrOffset == common::INVALID_OFFSET) {
+                break;
+            }
+            if (!visited.contains(nbrOffset)) {
+                visited.add(nbrOffset);
+                nbrOffsets.push_back(nbrOffset);
+            }
+        }
         auto nbrVectors = info.getEmbeddings(nbrOffsets, scanState);
         for (common::offset_t i = 0; i < nbrOffsets.size(); ++i) {
-            const auto nbrOffset = nbrOffsets[i];
-            if (!visited.contains(nbrOffset)) {
-                processNbrNodeInKNNSearch(queryVector, nbrVectors[i], nbrOffset, ef, visited,
-                    info.metricFunc, info.getDimension(), candidates, result);
-            }
+            processNbrNodeInKNNSearch(queryVector, nbrVectors[i], nbrOffsets[i], ef, visited,
+                info.metricFunc, info.getDimension(), candidates, result);
         }
     }
     return HNSWIndex::popTopK(result, k);
@@ -220,8 +227,9 @@ template<typename Embedding>
 static bool checkEmbeddingValidity(const std::vector<NodeWithDistanceAndEmbedding>& nbrs,
     common::idx_t nbrIdx, Embedding& embeddings, GetEmbeddingsScanState& scanState) {
     const auto tmpEmbedding = embeddings.getEmbedding(nbrs[nbrIdx].getNodeOffset(), scanState);
-    return std::memcmp(nbrs[nbrIdx].embedding.getPtr(), tmpEmbedding.getPtr(),
-               embeddings.getDimension()) == 0;
+    const auto embedding = nbrs[nbrIdx].embedding.getPtr();
+    return embedding == tmpEmbedding.getPtr() ||
+           std::memcmp(embedding, tmpEmbedding.getPtr(), embeddings.getDimension()) == 0;
 }
 
 void InMemHNSWLayer::shrinkForNode(const InMemHNSWLayerInfo& info, InMemHNSWGraph* graph,
@@ -938,6 +946,10 @@ common::offset_t OnDiskHNSWIndex::searchNNInUpperLayer(const EmbeddingHandle& qu
         minDist = searchState.metricFunc(queryVector.getPtr(), currNodeVector.getPtr(),
             embeddings->getDimension());
     }
+    // A neighbour that was compared before cannot be closer than the current node.
+    auto& visited = searchState.visited;
+    visited.reset();
+    visited.add(currentNodeOffset);
     const auto scanState = searchState.upperGraph->prepareRelScan(*searchState.upperRelTableEntry,
         hnswStorageInfo.upperRelTableID, indexInfo.tableID, {} /* relProperties */);
     while (minDist < lastMinDist) {
@@ -947,6 +959,10 @@ common::offset_t OnDiskHNSWIndex::searchNNInUpperLayer(const EmbeddingHandle& qu
         for (const auto neighborChunk : neighborItr) {
             neighborChunk.forEach([&](auto neighbors, auto, auto i) {
                 auto neighbor = neighbors[i];
+                if (visited.contains(neighbor.offset)) {
+                    return;
+                }
+                visited.add(neighbor.offset);
                 const auto nbrVector =
                     embeddings->getEmbedding(neighbor.offset, *searchState.embeddingScanState);
                 if (!nbrVector.isNull()) {
@@ -1131,6 +1147,12 @@ void OnDiskHNSWIndex::oneHopSearch(const EmbeddingHandle& queryVector,
     graph::Graph::EdgeIterator& nbrItr, HNSWSearchState& searchState,
     min_node_priority_queue_t& candidates, max_node_priority_queue_t& results) const {
     for (const auto neighborChunk : nbrItr) {
+        neighborChunk.forEach([&](auto neighbors, auto, auto i) {
+            const auto offset = neighbors[i].offset;
+            if (!searchState.visited.contains(offset) && searchState.isMasked(offset)) {
+                searchState.embeddings->prefetch(offset);
+            }
+        });
         neighborChunk.forEach([&](auto neighbors, auto, auto i) {
             const auto nbr = neighbors[i];
             if (!searchState.visited.contains(nbr.offset) && searchState.isMasked(nbr.offset)) {
