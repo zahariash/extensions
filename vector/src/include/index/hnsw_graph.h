@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "common/data_chunk/data_chunk.h"
+#include "index/float_distance.h"
 #include "index/hnsw_index_utils.h"
 #include "processor/operator/base_partitioner_shared_state.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -94,6 +95,8 @@ public:
     InMemEmbeddings(transaction::Transaction* transaction, common::ArrayTypeInfo typeInfo,
         common::table_id_t tableID, common::column_id_t columnID);
 
+    metric_func_t getMetricFunction(MetricType metric) const override;
+
     EmbeddingHandle getEmbedding(common::offset_t offset,
         GetEmbeddingsScanState& scanState) const override;
     std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
@@ -103,7 +106,15 @@ public:
         transaction::Transaction* transaction = nullptr) const override;
 
 private:
+    bool hasFloatViews() const {
+        return info.typeInfo.getChildType().getLogicalTypeID() == common::LogicalTypeID::FLOAT;
+    }
+    void initFloatViews();
+
+private:
     storage::CachedColumn* data;
+    // One per row if the vectors consist of floats. NULL vectors have no values.
+    std::vector<FloatEmbeddingView> floatViews;
 };
 
 class QuantizedInMemEmbeddings final : public HNSWIndexEmbeddings {

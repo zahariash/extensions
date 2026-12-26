@@ -227,8 +227,9 @@ template<typename Embedding>
 static bool checkEmbeddingValidity(const std::vector<NodeWithDistanceAndEmbedding>& nbrs,
     common::idx_t nbrIdx, Embedding& embeddings, GetEmbeddingsScanState& scanState) {
     const auto tmpEmbedding = embeddings.getEmbedding(nbrs[nbrIdx].getNodeOffset(), scanState);
-    return std::memcmp(nbrs[nbrIdx].embedding.getPtr(), tmpEmbedding.getPtr(),
-               embeddings.getDimension()) == 0;
+    const auto embedding = nbrs[nbrIdx].embedding.getPtr();
+    return embedding == tmpEmbedding.getPtr() ||
+           std::memcmp(embedding, tmpEmbedding.getPtr(), embeddings.getDimension()) == 0;
 }
 
 void InMemHNSWLayer::shrinkForNode(const InMemHNSWLayerInfo& info, InMemHNSWGraph* graph,

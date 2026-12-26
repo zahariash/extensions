@@ -67,6 +67,19 @@ struct InMemEmbeddingLocalState : GetEmbeddingsScanState {
     const common::LogicalType& type;
 };
 
+struct FloatInMemEmbeddingLocalState final : GetEmbeddingsScanState {
+    explicit FloatInMemEmbeddingLocalState(const FloatEmbeddingView* views) : views{views} {}
+
+    void* getEmbeddingPtr(const EmbeddingHandle& handle) override {
+        return const_cast<FloatEmbeddingView*>(&views[handle.offsetInData]);
+    }
+
+    void addEmbedding(const EmbeddingHandle&) override {}
+    void reclaimEmbedding(const EmbeddingHandle&) override {}
+
+    const FloatEmbeddingView* views;
+};
+
 struct QuantizedInMemEmbeddingLocalState : GetEmbeddingsScanState {
     explicit QuantizedInMemEmbeddingLocalState(const QuantizedEmbeddingView* views)
         : views(views) {}
@@ -259,10 +272,42 @@ InMemEmbeddings::InMemEmbeddings(transaction::Transaction* transaction,
     } else {
         throw common::RuntimeException("Miss cached column, which should never happen.");
     }
+    if (hasFloatViews()) {
+        initFloatViews();
+    }
+}
+
+void InMemEmbeddings::initFloatViews() {
+    // A chunk has no values for deleted rows at its end, but the build asks for their embeddings
+    // too.
+    floatViews.resize(data->columnChunks.size() * common::StorageConfig::NODE_GROUP_SIZE,
+        FloatEmbeddingView{nullptr, 0});
+    for (auto groupIdx = 0u; groupIdx < data->columnChunks.size(); groupIdx++) {
+        if (data->columnChunks[groupIdx] == nullptr) {
+            continue;
+        }
+        const auto& listChunk = data->columnChunks[groupIdx]->cast<ListChunkData>();
+        const auto values = listChunk.getDataColumnChunk()->getData<float>();
+        const auto startOffset = StorageUtils::getStartOffsetOfNodeGroup(groupIdx);
+        for (auto i = 0u; i < listChunk.getNumValues(); i++) {
+            if (!listChunk.isNull(i)) {
+                floatViews[startOffset + i] = FloatDistance::getView(
+                    values + listChunk.getListStartOffset(i), info.getDimension());
+            }
+        }
+    }
+}
+
+metric_func_t InMemEmbeddings::getMetricFunction(MetricType metric) const {
+    return hasFloatViews() ? FloatDistance::getMetricFunction(metric) :
+                             HNSWIndexEmbeddings::getMetricFunction(metric);
 }
 
 std::unique_ptr<GetEmbeddingsScanState> InMemEmbeddings::constructScanState(
     transaction::Transaction*) const {
+    if (hasFloatViews()) {
+        return std::make_unique<FloatInMemEmbeddingLocalState>(floatViews.data());
+    }
     return std::make_unique<InMemEmbeddingLocalState>(data, info.typeInfo.getChildType());
 }
 
@@ -275,7 +320,8 @@ static bool isNull(common::offset_t offset, CachedColumn* data) {
 
 EmbeddingHandle InMemEmbeddings::getEmbedding(common::offset_t offset,
     GetEmbeddingsScanState& scanState) const {
-    if (isNull(offset, data)) {
+    if (hasFloatViews() ? offset >= floatViews.size() || floatViews[offset].values == nullptr :
+                          isNull(offset, data)) {
         return EmbeddingHandle::createNullHandle();
     }
     return EmbeddingHandle{offset, &scanState};
