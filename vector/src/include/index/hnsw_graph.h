@@ -81,6 +81,9 @@ public:
     virtual std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
         GetEmbeddingsScanState& scanState) const = 0;
 
+    // Asks the CPU to load an embedding that is compared soon.
+    virtual void prefetch(common::offset_t) const {}
+
     common::length_t getDimension() const { return info.getDimension(); }
     virtual metric_func_t getMetricFunction(MetricType metric) const;
     virtual std::unique_ptr<GetEmbeddingsScanState> constructScanState(
@@ -156,6 +159,7 @@ public:
     DELETE_BOTH_COPY(CachedQuantizedColumn);
 
     bool isNull(common::offset_t offset) const { return nullMask[offset] != 0; }
+    void prefetch(common::offset_t offset) const;
     const QuantizedEmbeddingView* getViews() const { return views.data(); }
     common::offset_t getNumNodes() const { return nullMask.size(); }
 
@@ -186,6 +190,7 @@ public:
     std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const override;
     metric_func_t getMetricFunction(MetricType metric) const override;
+    void prefetch(common::offset_t offset) const override;
 
 private:
     QuantizationType quantization;
