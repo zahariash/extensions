@@ -180,6 +180,60 @@
 1
 2
 
+-CASE RerankPromotesCandidatesBeyondK
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE embeddings (id int64, vec FLOAT[4], PRIMARY KEY (id));
+---- ok
+# The vectors differ by less than one SQ8 step, so their quantized distances are all equal.
+-STATEMENT UNWIND range(0, 29) AS i CREATE (:embeddings {id: i, vec: CAST([1.0, i * 0.0001, 0.0, 0.0] AS FLOAT[4])});
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'rerank_index', 'vec', metric := 'l2', quantization := 'sq8', use_full_precision_rerank := true);
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'rerank_index', [1.0, 0.0017, 0.0, 0.0], 1) RETURN node.id;
+---- 1
+17
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'rerank_index', [1.0, 0.0004, 0.0, 0.0], 1) RETURN node.id;
+---- 1
+4
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'rerank_index', [1.0, 0.0004, 0.0, 0.0], 1, efs := 9223372036854775807) RETURN node.id;
+---- 1
+4
+
+-CASE RerankSkipsCandidatesThatAreTooFar
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE embeddings (id int64, vec FLOAT[4], PRIMARY KEY (id));
+---- ok
+-STATEMENT UNWIND range(0, 99) AS i CREATE (:embeddings {id: i, vec: CAST([1.0, i * 0.01, 0.5, 0.0] AS FLOAT[4])});
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'l2_index', 'vec', metric := 'l2', quantization := 'sq8', use_full_precision_rerank := true);
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'cos_index', 'vec', quantization := 'sq16', use_full_precision_rerank := true);
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'l2_index', [1.0, 0.402, 0.5, 0.0], 3) RETURN node.id ORDER BY distance;
+-CHECK_ORDER
+---- 3
+40
+41
+39
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'cos_index', [1.0, 0.402, 0.5, 0.0], 3) RETURN node.id ORDER BY distance;
+-CHECK_ORDER
+---- 3
+40
+41
+39
+
+-CASE RerankOfVeryLargeValues
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE embeddings (id int64, vec DOUBLE[4], PRIMARY KEY (id));
+---- ok
+-STATEMENT UNWIND range(0, 29) AS i CREATE (:embeddings {id: i, vec: CAST([1e30, i * 1e25, 0.0, 0.0] AS DOUBLE[4])});
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'e_hnsw_index', 'vec', metric := 'l2', quantization := 'sq8', use_full_precision_rerank := true);
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'e_hnsw_index', CAST([1e30, 1.7e26, 0.0, 0.0] AS DOUBLE[4]), 1) RETURN node.id;
+---- 1
+17
+
 -CASE 8DimL2Sq
 -LOAD_DYNAMIC_EXTENSION vector
 -STATEMENT CREATE NODE TABLE embeddings (id int64, vec FLOAT[8], PRIMARY KEY (id));

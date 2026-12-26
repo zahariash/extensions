@@ -60,6 +60,11 @@ struct HNSWIndexUtils {
         QuantizationType quantization = QuantizationType::NONE);
     static metric_func_t getQuantizedCachedMetricsFunction(MetricType metric,
         QuantizationType quantization);
+    // Returns a lower bound for the distance between two full-precision vectors, given their
+    // quantized forms and the distance between those.
+    static double getMinExactDistance(MetricType metric, double quantizedDistance,
+        const QuantizedEmbeddingView& left, const QuantizedEmbeddingView& right,
+        uint64_t dimension);
     static uint64_t getQuantizedEmbeddingPayloadOffset(QuantizationType quantization);
     static uint64_t getQuantizedEmbeddingStride(uint64_t dimension,
         QuantizationType quantization);

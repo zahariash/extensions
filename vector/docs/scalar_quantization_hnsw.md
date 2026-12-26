@@ -41,8 +41,11 @@ Supported values are:
 
 When quantization is enabled, query distance evaluation uses the quantized representation unless
 full-precision rerank is enabled. With `use_full_precision_rerank := true`, HNSW candidate
-generation uses quantized distances, then final candidate ordering is recomputed against the
-original full-precision embedding column.
+generation uses quantized distances. The candidates the search kept (up to `efs`, 200 by default, or
+`k` if that is larger) are then rescored against the original full-precision embedding column, and
+the nearest `k` are returned. The error of a quantized distance has an upper bound, so candidates
+that cannot be among the nearest `k` are not read. The rerank can only improve recall if `efs` is
+larger than `k`. Raise `efs` if many vectors are closer to each other than one quantization step.
 
 ## Physical Storage
 
@@ -187,8 +190,8 @@ When a query uses a quantized index:
      than one point lookup per neighbor.
 3. HNSW graph traversal reads neighbors from the existing graph rel tables.
 4. Distance evaluation reads quantized embedding views from the selected provider.
-5. If full-precision rerank is enabled, the final candidates are rescored using `OnDiskEmbeddings`
-   over the original embedding column.
+5. If full-precision rerank is enabled, the candidates are rescored using `OnDiskEmbeddings`
+   over the original embedding column before the nearest `k` are selected.
 
 For quantized on-disk query, `cache_embeddings := true` does not cache full-precision embeddings.
 It caches the quantized representation in memory after hydrating it from durable `_QEMB` rows. If

@@ -1,6 +1,8 @@
 #include "index/hnsw_index.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <unordered_set>
@@ -257,11 +259,11 @@ void InMemHNSWIndex::moveToPartitionState(HNSWIndexPartitionerSharedState& parti
 std::vector<NodeWithDistance> HNSWIndex::popTopK(max_node_priority_queue_t& result,
     common::length_t k) {
     // Gather top k elements from result priority queue.
-    std::vector<NodeWithDistance> topK;
-    topK.reserve(k);
     while (result.size() > k) {
         result.pop();
     }
+    std::vector<NodeWithDistance> topK;
+    topK.reserve(result.size());
     while (!result.empty() && topK.size() < k) {
         auto node = result.top();
         topK.push_back(node);
@@ -569,10 +571,10 @@ std::vector<NodeWithDistance> OnDiskHNSWIndex::search(Transaction* transaction,
     auto result = searchFromCheckpointed(transaction, queryVector, searchState);
     searchFromUnCheckpointed(transaction, queryVector, searchState, result);
     if (result.size() < searchState.k) {
+        // Already ranked by full-precision distances when the index has a rerank.
         result = searchBruteForce(transaction, queryVector, exactQueryVector, searchState);
-    }
-    if (searchState.exactEmbeddings != nullptr) {
-        exactRerankResults(exactQueryVector, searchState, result);
+    } else if (searchState.exactEmbeddings != nullptr) {
+        exactRerankResults(queryVector, exactQueryVector, searchState, result);
     }
     result.resize(std::min<uint64_t>(result.size(), searchState.k));
     return result;
@@ -654,24 +656,47 @@ void OnDiskHNSWIndex::searchFromUnCheckpointed(Transaction* transaction,
     });
 }
 
-void OnDiskHNSWIndex::exactRerankResults(const EmbeddingHandle& exactQueryVector,
-    HNSWSearchState& searchState, std::vector<NodeWithDistance>& result) const {
+void OnDiskHNSWIndex::exactRerankResults(const EmbeddingHandle& queryVector,
+    const EmbeddingHandle& exactQueryVector, HNSWSearchState& searchState,
+    std::vector<NodeWithDistance>& result) const {
     if (config.quantization == QuantizationType::NONE || searchState.exactEmbeddings == nullptr) {
         return;
     }
+    const auto dimension = searchState.embeddings->getDimension();
+    // Vectors are read in the order of their smallest possible distance, until no other row can be
+    // among the k nearest.
     for (auto& node : result) {
-        const auto vector = searchState.exactEmbeddings->getEmbedding(node.nodeOffset,
-            *searchState.exactEmbeddingScanState);
+        const auto vector =
+            searchState.embeddings->getEmbedding(node.nodeOffset, *searchState.embeddingScanState);
+        node.distance =
+            vector.isNull() ?
+                0.0 :
+                HNSWIndexUtils::getMinExactDistance(config.metric, node.distance,
+                    *static_cast<const QuantizedEmbeddingView*>(queryVector.getPtr()),
+                    *static_cast<const QuantizedEmbeddingView*>(vector.getPtr()), dimension);
+    }
+    std::ranges::sort(result, {}, &NodeWithDistance::distance);
+    max_node_priority_queue_t nearest;
+    for (const auto& [offset, minDistance] : result) {
+        if (nearest.size() >= searchState.k && minDistance > nearest.top().distance) {
+            break;
+        }
+        const auto vector =
+            searchState.exactEmbeddings->getEmbedding(offset, *searchState.exactEmbeddingScanState);
         if (vector.isNull()) {
-            node.distance = std::numeric_limits<double_t>::max();
             continue;
         }
-        node.distance = exactMetricFunc(exactQueryVector.getPtr(), vector.getPtr(),
-            searchState.embeddings->getDimension());
+        auto distance = exactMetricFunc(exactQueryVector.getPtr(), vector.getPtr(), dimension);
+        if (std::isnan(distance)) {
+            // Nothing compares as nearer than a NaN, so it would stay at the top of the heap.
+            distance = std::numeric_limits<double>::infinity();
+        }
+        nearest.push({offset, distance});
+        if (nearest.size() > searchState.k) {
+            nearest.pop();
+        }
     }
-    std::ranges::sort(result, [](const NodeWithDistance& l, const NodeWithDistance& r) {
-        return l.distance < r.distance;
-    });
+    result = popTopK(nearest, searchState.k);
 }
 
 static std::tuple<catalog::TableCatalogEntry*, catalog::TableCatalogEntry*,
@@ -1020,7 +1045,8 @@ std::vector<NodeWithDistance> OnDiskHNSWIndex::searchKNNInLayer(Transaction* tra
         }
         }
     }
-    return popTopK(results, searchState.k);
+    // A rerank can only promote the rows it is given, so it gets every candidate the search kept.
+    return popTopK(results, searchState.exactEmbeddings ? searchState.ef : searchState.k);
 }
 
 SearchType OnDiskHNSWIndex::getFilteredSearchType(Transaction* transaction,
