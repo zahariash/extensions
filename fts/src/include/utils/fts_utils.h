@@ -29,6 +29,10 @@ struct FTSUtils {
     // Escapes backslashes and single quotes for a single-quoted Cypher string literal.
     static std::string escapeCypherString(const std::string& str);
 
+    static std::vector<std::string> removeStopWords(std::vector<std::string> terms,
+        const FTSConfig& config, storage::MemoryManager* mm, storage::NodeTable* stopwordsTable,
+        transaction::Transaction* tx);
+
     static std::vector<std::string> stemTerms(std::vector<std::string> terms,
         const FTSConfig& config, storage::MemoryManager* mm, storage::NodeTable* stopwordsTable,
         transaction::Transaction* tx, bool isConjunctive, bool isQuery);
@@ -70,7 +74,8 @@ struct FTSUtils {
         return std::format("{}_tokenize", getInternalTablePrefix(tableID, indexName));
     }
 
-    static std::vector<std::string> tokenizeString(std::string& str, const FTSConfig& tokenizer);
+    static std::vector<std::string> tokenizeString(std::string& str, const FTSConfig& config,
+        bool isQuery);
 
     // DROP MACRO IF EXISTS throws when the macro is missing, so the statement is only emitted for
     // an existing macro.

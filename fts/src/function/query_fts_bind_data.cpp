@@ -33,6 +33,8 @@ QueryFTSOptionalParams::QueryFTSOptionalParams(const binder::expression_vector& 
             conjunctive = function::OptionalParam<Conjunctive>(optionalParam);
         } else if (paramName == TopK::NAME) {
             topK = function::OptionalParam<TopK>(optionalParam);
+        } else if (paramName == Syntax::NAME) {
+            syntax = function::OptionalParam<Syntax>(optionalParam);
         } else {
             throw common::BinderException{"Unknown optional parameter: " + paramName};
         }
@@ -44,15 +46,19 @@ void QueryFTSOptionalParams::evaluateParams(main::ClientContext* context) {
     b.evaluateParam(context);
     conjunctive.evaluateParam(context);
     topK.evaluateParam(context);
+    syntax.evaluateParam(context);
+}
+
+std::string QueryFTSBindData::getQuery(main::ClientContext& context) const {
+    return ExpressionUtil::evaluateLiteral<std::string>(&context, query, LogicalType::STRING());
 }
 
 std::vector<std::string> QueryFTSBindData::getQueryTerms(main::ClientContext& context) const {
-    auto queryInStr =
-        ExpressionUtil::evaluateLiteral<std::string>(&context, query, LogicalType::STRING());
+    auto queryInStr = getQuery(context);
     auto config = auxInfo.config;
     FTSUtils::normalizeQuery(queryInStr, config.ignorePatternQuery,
         true /* protectWildcardChars */);
-    auto terms = FTSUtils::tokenizeString(queryInStr, config);
+    auto terms = FTSUtils::tokenizeString(queryInStr, config, true /* isQuery */);
     auto stopWordsTable =
         StorageManager::Get(context)
             ->getTable(catalog::Catalog::Get(context)

@@ -11,6 +11,8 @@
 #include "function/scalar_function.h"
 #include "re2.h"
 #include "utils/fts_utils.h"
+#include "utils/unicode_tokenizer.h"
+#include <format>
 
 namespace lbug {
 namespace fts_extension {
@@ -50,6 +52,16 @@ struct JiebaTokenizer {
     }
 };
 
+template<bool STRIP_ACCENTS>
+struct UnicodeTokenizerOperation {
+    static void operation(string_t& text, string_t& /*tokenizerName*/, string_t& tokenChars,
+        list_entry_t& result, common::ValueVector& resultVector, void* /*dataPtr*/) {
+        addTokensToVector(
+            UnicodeTokenizer::tokenize(text.getAsString(), tokenChars.getAsString(), STRIP_ACCENTS),
+            result, resultVector);
+    }
+};
+
 struct SimpleTokenizer {
     static void operation(string_t& text, string_t& /*tokenizerName*/, string_t& /*extraParam*/,
         list_entry_t& result, common::ValueVector& resultVector, void* /*dataPtr*/) {
@@ -64,7 +76,7 @@ static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& inp
         throw BinderException{"The tokenizer parameter must be a literal expression."};
     }
     if (input.arguments[2]->expressionType != ExpressionType::LITERAL) {
-        throw BinderException{"The path to the jieba dict directory must be a literal expression."};
+        throw BinderException{"The third argument of TOKENIZE must be a literal expression."};
     }
     auto value = evaluator::ExpressionEvaluatorUtils::evaluateConstantExpression(input.arguments[1],
         input.context);
@@ -79,6 +91,24 @@ static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& inp
                 JiebaTokenizer>;
         return std::make_unique<JiebaBindData>(
             binder::ExpressionUtil::getDataTypes(input.arguments), std::move(jieba));
+    } else if (tokenizer == UnicodeTokenizer::NAME ||
+               tokenizer == UnicodeTokenizer::NAME_WITHOUT_ACCENTS) {
+        if (input.arguments[2]->getDataType().getLogicalTypeID() != LogicalTypeID::STRING) {
+            throw BinderException{std::format("Argument 3 of TOKENIZE must be a STRING, not {}.",
+                input.arguments[2]->getDataType().toString())};
+        }
+        UnicodeTokenizer::validateTokenChars(
+            evaluator::ExpressionEvaluatorUtils::evaluateConstantExpression(input.arguments[2],
+                input.context)
+                .getValue<std::string>());
+        input.definition->ptrCast<ScalarFunction>()->execFunc =
+            tokenizer == UnicodeTokenizer::NAME ?
+                ScalarFunction::TernaryRegexExecFunction<string_t, string_t, string_t, list_entry_t,
+                    UnicodeTokenizerOperation<false>> :
+                ScalarFunction::TernaryRegexExecFunction<string_t, string_t, string_t, list_entry_t,
+                    UnicodeTokenizerOperation<true>>;
+        return FunctionBindData::getSimpleBindData(input.arguments,
+            LogicalType::LIST(LogicalType::STRING()));
     } else if (tokenizer == "simple" || tokenizer == "") {
         input.definition->ptrCast<ScalarFunction>()->execFunc =
             ScalarFunction::TernaryRegexExecFunction<string_t, string_t, string_t, list_entry_t,
@@ -86,9 +116,7 @@ static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& inp
         return FunctionBindData::getSimpleBindData(input.arguments,
             LogicalType::LIST(LogicalType::STRING()));
     } else {
-        throw common::BinderException{
-            "Unsupported tokenizer: " + tokenizer +
-            ".\nSupported tokenizers: 'simple' (default), 'jieba' (advanced Chinese)"};
+        throw BinderException{Tokenizer::getUnsupportedMessage(tokenizer)};
     }
 }
 

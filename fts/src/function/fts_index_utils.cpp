@@ -5,7 +5,10 @@
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "common/exception/binder.h"
 #include "common/exception/connection.h"
+#include "index/fts_index.h"
 #include "main/client_context.h"
+#include "storage/storage_manager.h"
+#include "storage/table/node_table.h"
 #include "transaction/transaction_context.h"
 #include <format>
 
@@ -46,6 +49,18 @@ catalog::NodeTableCatalogEntry* FTSIndexUtils::bindNodeTable(const main::ClientC
     binder::Binder::validateNodeTableType(tableEntry);
     validateIndexExistence(context, tableEntry, indexName, indexOperation);
     return tableEntry->ptrCast<catalog::NodeTableCatalogEntry>();
+}
+
+FTSIndex& FTSIndexUtils::getIndex(const main::ClientContext& context, common::table_id_t tableID,
+    const std::string& indexName) {
+    const auto table =
+        storage::StorageManager::Get(context)->getTable(tableID)->ptrCast<storage::NodeTable>();
+    const auto index = table->getIndex(indexName);
+    if (!index) {
+        throw common::BinderException{
+            std::format("Table {} doesn't have an index with name {}.", tableID, indexName)};
+    }
+    return index.value()->cast<FTSIndex>();
 }
 
 void FTSIndexUtils::validateAutoTransaction(const main::ClientContext& context,

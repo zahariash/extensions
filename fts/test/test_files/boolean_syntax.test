@@ -1,0 +1,454 @@
+-DATASET CSV empty-db
+
+--
+
+-DEFINE_STATEMENT_BLOCK CREATE_DOCS [
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, title STRING, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, title: 'graph database', body: 'a fast engine'}), (:Doc {id: 2, title: 'database graph', body: 'a slow engine'}), (:Doc {id: 3, title: 'graph theory', body: 'relational database'}), (:Doc {id: 4, title: 'network storage', body: 'running graphs databases'}), (:Doc {id: 5, title: 'gpt-4 in c++', body: 'node.js and the graph'}), (:Doc {id: 6, body: 'runner runaway runway runestone'}), (:Doc {id: 7, body: 'run'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['title', 'body'], tokenizer := 'unicode', token_chars := '+');
+---- ok
+]
+
+-CASE BooleanOperators
+-LOAD_DYNAMIC_EXTENSION fts
+-INSERT_STATEMENT_BLOCK CREATE_DOCS
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'theory storage', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+3
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'theory storage', syntax := 'boolean', conjunctive := true) RETURN node.id;
+---- 0
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '+graph engine', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 5
+1
+2
+3
+4
+5
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph -theory', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 4
+1
+2
+4
+5
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph AND NOT theory', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 4
+1
+2
+4
+5
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '(theory OR storage) AND database', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+3
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'theory OR engine -slow', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+1
+3
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph -(engine -fast) -(theory)', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 3
+1
+4
+5
+# A word of several parts needs all of them, and '-' inside a word is not an operator.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'gpt-4', syntax := 'boolean') RETURN node.id;
+---- 1
+5
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'c++ AND node.js', syntax := 'boolean') RETURN node.id;
+---- 1
+5
+# Stopwords are not indexed, so they are left out unless an operator applies to them.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'the theory', syntax := 'boolean', conjunctive := true) RETURN node.id;
+---- 1
+3
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'what is theory?', syntax := 'boolean') RETURN node.id;
+---- 1
+3
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'zzz', syntax := 'boolean') RETURN node.id;
+---- 0
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph -theory', syntax := 'boolean', top := 1) RETURN node.id;
+---- 1
+1
+# White space of any script separates words, and a repeated word counts once.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph\u3000-theory\u00A0-storage', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 3
+1
+2
+5
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'theory') WITH score AS once CALL QUERY_FTS_INDEX('Doc', 'idx', '+theory Theory theories', syntax := 'boolean') RETURN abs(score - once) < 0.0000001;
+---- 1
+True
+# The plain syntax ignores operators, as before.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '+graph -theory', syntax := 'plain') RETURN count(*);
+---- 1
+5
+
+# Without operators both syntaxes give the same scores.
+-CASE BooleanScores
+-LOAD_DYNAMIC_EXTENSION fts
+-INSERT_STATEMENT_BLOCK CREATE_DOCS
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph engine') WITH node.id AS id, score AS plain CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph engine', syntax := 'boolean') WHERE node.id = id RETURN count(*), max(abs(plain - score)) < 0.0000001;
+---- 1
+5|True
+
+# A prefix scores as one term, so many rare words don't outrank the word itself.
+-CASE BooleanPrefix
+-LOAD_DYNAMIC_EXTENSION fts
+-INSERT_STATEMENT_BLOCK CREATE_DOCS
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'run*') RETURN node.id ORDER BY score DESC LIMIT 1;
+---- 1
+6
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'run*', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 3
+4
+6
+7
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'run*', syntax := 'boolean') WHERE node.id >= 6 RETURN min(score) * 2 > max(score);
+---- 1
+True
+# Also finds the indexed form of the word before '*'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'running*', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+4
+7
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'node.js*', syntax := 'boolean') RETURN node.id;
+---- 1
+5
+
+-CASE BooleanPhrase
+-LOAD_DYNAMIC_EXTENSION fts
+-INSERT_STATEMENT_BLOCK CREATE_DOCS
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"graph database"', syntax := 'boolean') RETURN node.id;
+---- 1
+1
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"Graph Database"', syntax := 'boolean', top := 1) RETURN node.id;
+---- 1
+1
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'database -"graph database"', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 3
+2
+3
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'database -"graph database"', syntax := 'boolean', top := 10) RETURN node.id ORDER BY node.id;
+---- 3
+2
+3
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"graph theory" OR "slow engine"', syntax := 'boolean', top := 10) RETURN node.id ORDER BY node.id;
+---- 2
+2
+3
+# A phrase includes its stopwords, does not span properties, and compares words before stemming.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"the graph"', syntax := 'boolean') RETURN node.id;
+---- 1
+5
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"theory relational"', syntax := 'boolean') RETURN node.id;
+---- 0
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"running"', syntax := 'boolean') RETURN node.id;
+---- 1
+4
+# Rows changed in the same transaction.
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:Doc {id: 8, title: 'new graph database', body: 'x'});
+---- ok
+-STATEMENT MATCH (d:Doc) WHERE d.id = 1 SET d.title = 'graph and database';
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"graph database"', syntax := 'boolean') RETURN node.id;
+---- 1
+8
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"graph database"', syntax := 'boolean') RETURN node.id;
+---- 1
+1
+
+# The same documents and order with and without `top`, which checks phrases in a different way.
+-CASE BooleanPhraseTop
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT UNWIND range(1, 5000) AS i CREATE (:Doc {id: i, body: CASE WHEN i % 7 = 0 THEN 'alpha beta' ELSE 'beta alpha' END + repeat(' filler', i % 40)});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"alpha beta"', syntax := 'boolean') RETURN count(*), min(node.id % 7), max(node.id % 7);
+---- 1
+714|0|0
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"alpha beta"', syntax := 'boolean', top := 5) RETURN node.id ORDER BY score DESC, node.id;
+-CHECK_ORDER
+---- 5
+280
+560
+840
+1120
+1400
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"alpha beta"', syntax := 'boolean') RETURN node.id ORDER BY score DESC, node.id LIMIT 5;
+-CHECK_ORDER
+---- 5
+280
+560
+840
+1120
+1400
+
+-CASE BooleanErrors
+-LOAD_DYNAMIC_EXTENSION fts
+-INSERT_STATEMENT_BLOCK CREATE_DOCS
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph', syntax := 'lucene') RETURN node.id;
+---- error
+Binder exception: Unsupported syntax: lucene. Supported values: 'plain' (default), 'boolean'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph OR network AND storage', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 22: AND and OR need parentheses to be combined. For example: graph OR (network AND storage)
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'machine learning OR graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 21: AND or OR must be between all words of a group or none. Quote words that belong together or put them in parentheses.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '-theory NOT graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: it only excludes words. Add a word to search for.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph OR NOT theory', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 10: an excluded word cannot be next to OR, because almost every document would match. Use AND NOT.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'title:graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: searching a single field ('field:word') is not supported. To search for the text, quote it: "title:graph".
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'über "graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 6: the double quote is never closed.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '(graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: '(' has no matching ')'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph)', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 6: ')' has no matching '('.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph AND', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 10: a word is missing at the end of the query.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'g* graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: 'g*' needs at least 2 characters before the '*'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '*base', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: '*' works only at the end of a word.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'databse~1', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: '~1' needs an index that stores words as written. Create it with keep_original := true or stemmer := 'none'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'a||b', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: '|' is not an operator. Use AND or OR.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'the and', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: it has only stopwords or characters that this index does not store.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: the query is empty.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', {must: ['graph']}, syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: ranges and maps are not supported. Write the query as one string and filter ranges with WHERE.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph AND NOT database OR theory', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 27: AND and OR need parentheses to be combined. For example: (graph AND NOT database) OR theory
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph OR theory AND NOT database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 21: AND and OR need parentheses to be combined. For example: graph OR (theory AND NOT database)
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph AND NOT database theory', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 24: AND or OR must be between all words of a group or none. Quote words that belong together or put them in parentheses.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph database AND NOT theory', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 20: AND or OR must be between all words of a group or none. Quote words that belong together or put them in parentheses. To exclude a word from the whole group, use '-' instead of AND NOT.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '-database OR graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: an excluded word cannot be next to OR, because almost every document would match. Use AND NOT.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'title:"graph database"', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: searching a single field ('field:word') is not supported. Leave out the ':'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'title:(graph database)', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: searching a single field ('field:word') is not supported. Leave out the ':'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"graph database"^2', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 17: boosts ('word^2') are not supported.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '(graph database)^2', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 17: boosts ('word^2') are not supported.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"graph database"~2', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 17: '~' is not supported after a phrase.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"graph"database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 8: a space is missing after a phrase.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph(database)', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 6: a space is missing before '('.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph ""', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 7: the phrase is empty.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph - database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 7: '-' must be directly before a word. To search for words around it, leave it out.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph & database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 7: '&' is not an operator. Use AND or OR.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph and not database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 11: 'not' excludes a word only in upper case. Write AND NOT, or leave it out.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph -the', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 8: 'the' cannot be excluded, because it has only stopwords or characters that this index does not store. Leave it out, or filter with CONTAINS.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph AND (the -database)', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 12: apart from excluded words, this has only stopwords or characters that this index does not store. Add another word.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'node.j*', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: 'j*' needs at least 2 characters before the '*'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'c#*', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: 'c#*' ends with a character that this index does not store.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"the and"', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: the phrase "the and" has only stopwords or characters that this index does not store. Add another word, or filter with CONTAINS.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '+the graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 2: 'the' cannot be required, because it has only stopwords or characters that this index does not store. Leave it out, or filter with CONTAINS.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'title: graph', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: searching a single field ('field:word') is not supported. Leave out the ':'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph –database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 7: '–' is not an operator. Use '-'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '“graph database”', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: '“' is not an operator. Use '"'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph – database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 7: '–' is not an operator. Use '-'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph,database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 6: separate words with spaces. To search for the text, quote it: "graph,database".
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'gra?*', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 4: '?' is not a wildcard in this syntax. Use '*' at the end of a word. To search for the text, quote it: "gra?*".
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph nOT database', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 7: 'not' excludes a word only in upper case. Write AND NOT, or leave it out.
+# The default tokenizer drops digits.
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'simple', ['body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'simple', 'graph AND 404', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 11: this index does not store '404', because its tokenizer or ignore_pattern removes it. Leave it out, or filter with CONTAINS.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'simple', 'graph 404', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+4
+5
+
+# Enough matches to score on several threads, with NULLs and deleted rows.
+-CASE BooleanParallel
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, a STRING, b STRING);
+---- ok
+-STATEMENT COPY Doc FROM (UNWIND range(1, 15000) AS i RETURN i, CASE WHEN i % 5 = 0 THEN NULL WHEN i % 7 = 0 THEN 'alpha beta' ELSE 'beta alpha' END, repeat('filler ', i % 5));
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['a', 'b'], stemmer := 'none');
+---- ok
+-STATEMENT MATCH (d:Doc) WHERE d.id % 100 = 7 DELETE d;
+---- ok
+-STATEMENT MATCH (d:Doc) WHERE (d.id % 7 = 0) AND (d.id % 5 <> 0) RETURN count(*);
+---- 1
+1692
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"alpha beta"', syntax := 'boolean') RETURN count(*), count(DISTINCT node.a);
+---- 1
+1692|1
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'aplha~1 -"alpha beta"', syntax := 'boolean') RETURN count(*), count(DISTINCT node.a);
+---- 1
+10158|1
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"alpha beta"', syntax := 'boolean') WITH max(score) AS best CALL QUERY_FTS_INDEX('Doc', 'idx', '"alpha beta"', syntax := 'boolean', top := 3) WITH best, count(*) AS n, min(score) AS worst RETURN n, worst = best;
+---- 1
+3|True
+
+-CASE BooleanJieba
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: '我来到北京清华大学'}), (:Doc {id: 2, body: '清华大学在北京'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], tokenizer := 'jieba', stemmer := 'none');
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '清华*', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"北京清华大学"', syntax := 'boolean') RETURN node.id;
+---- 1
+1
+
+# With the original words, the form in the query ranks first and '~' finds typos.
+-CASE BooleanKeepOriginal
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'run fast'}), (:Doc {id: 2, body: 'running shoes'}), (:Doc {id: 3, body: 'the runs database'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'keep', ['body'], tokenizer := 'unicode', token_chars := '+', keep_original := true);
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'stem', ['body'], tokenizer := 'unicode', token_chars := '+');
+---- ok
+-STATEMENT CREATE (:Doc {id: 4, body: 'running c++ graphs'});
+---- ok
+# Every form is found and the one in the query is first.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'runs', syntax := 'boolean') RETURN node.id ORDER BY score DESC, node.id;
+-CHECK_ORDER
+---- 4
+3
+1
+2
+4
+# A prefix is about words as written.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'runn*', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+2
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', '"running c++"', syntax := 'boolean') RETURN node.id;
+---- 1
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'databsae~1', syntax := 'boolean') RETURN node.id;
+---- 1
+3
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'runnnin~2 -shoes', syntax := 'boolean') RETURN node.id;
+---- 1
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'stem', 'runnig~1', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: '~1' needs an index that stores words as written. Create it with keep_original := true or stemmer := 'none'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'runnig~', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 7: '~' must be directly after a word and followed by 1 or 2, as in 'word~1'.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'rung~2', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: '~2' needs a word of at least 6 characters.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'gpt-four~1', syntax := 'boolean') RETURN node.id;
+---- error
+Binder exception: Invalid full text query at position 1: '~1' works only after a single word, but this index splits 'gpt-four' into 2.
+
+-CASE BooleanStripAccents
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'Café in Tromsø'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], tokenizer := 'unicode', strip_accents := true, keep_original := true);
+---- ok
+-STATEMENT CREATE (:Doc {id: 2, body: 'cafe\u0301 tromso'});
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'CAFÉ AND trömso*', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '"in tromso" OR cfae~1', syntax := 'boolean') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2

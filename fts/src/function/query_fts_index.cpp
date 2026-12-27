@@ -1,6 +1,10 @@
 #include "function/query_fts_index.h"
 
+#include <algorithm>
+#include <array>
 #include <mutex>
+#include <numeric>
+#include <optional>
 #include <queue>
 
 #include "binder/binder.h"
@@ -10,8 +14,10 @@
 #include "catalog/catalog.h"
 #include "catalog/fts_index_catalog_entry.h"
 #include "common/exception/binder.h"
-#include "common/types/internal_id_util.h"
+#include "common/exception/interrupt.h"
+#include "function/boolean_search.h"
 #include "function/fts_index_utils.h"
+#include "function/fts_postings.h"
 #include "function/gds/gds_utils.h"
 #include "function/query_fts_bind_data.h"
 #include "graph/on_disk_graph.h"
@@ -23,6 +29,7 @@
 #include "re2.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
+#include "utils/edit_distance.h"
 #include "utils/fts_utils.h"
 
 namespace lbug {
@@ -39,23 +46,42 @@ struct DocScore {
     double score;
 };
 
-struct QFTSSharedState : public GDSFuncSharedState {
-    common::table_id_t outputTableID;
+// Keeps the k best documents. Among equal scores the smaller offset is better.
+class TopKDocs {
+public:
+    explicit TopKDocs(uint64_t k) : k{k} {}
 
-    QFTSSharedState(std::shared_ptr<processor::FactorizedTable> fTable,
-        std::unique_ptr<graph::Graph> graph, common::table_id_t outputTableID)
-        : GDSFuncSharedState{std::move(fTable), std::move(graph)}, outputTableID{outputTableID} {}
-
-    virtual void addDocScore(std::vector<ValueVector*> vectors,
-        processor::FactorizedTable& localTable, DocScore docScore) {
-        DASSERT(vectors[0]->dataType.getLogicalTypeID() == LogicalTypeID::INTERNAL_ID);
-        DASSERT(vectors[1]->dataType.getLogicalTypeID() == LogicalTypeID::DOUBLE);
-        vectors[0]->setValue(0, internalID_t{(common::offset_t)docScore.offset, outputTableID});
-        vectors[1]->setValue(0, docScore.score);
-        localTable.append(vectors);
+    void add(const DocScore& doc) {
+        if (heap.size() < k) {
+            heap.push(doc);
+        } else if (IsBetter{}(doc, heap.top())) {
+            heap.pop();
+            heap.push(doc);
+        }
     }
 
-    virtual void finalizeResult() { factorizedTablePool.mergeLocalTables(); }
+    bool empty() const { return heap.empty(); }
+
+    bool canAdd(const DocScore& doc) const {
+        return heap.size() < k || IsBetter{}(doc, heap.top());
+    }
+
+    DocScore popWorst() {
+        auto doc = heap.top();
+        heap.pop();
+        return doc;
+    }
+
+    struct IsBetter {
+        bool operator()(const DocScore& left, const DocScore& right) const {
+            return left.score != right.score ? left.score > right.score :
+                                               left.offset < right.offset;
+        }
+    };
+
+private:
+    uint64_t k;
+    std::priority_queue<DocScore, std::vector<DocScore>, IsBetter> heap;
 };
 
 struct ScoreFTInsertState {
@@ -64,228 +90,371 @@ struct ScoreFTInsertState {
     std::vector<ValueVector*> vectors;
 
     ScoreFTInsertState();
+
+    void set(sel_t pos, nodeID_t nodeID, double score) {
+        docsVector.setValue(pos, nodeID);
+        scoreVector.setValue(pos, score);
+    }
+    void append(processor::FactorizedTable& table, sel_t numDocs) {
+        docsVector.state->getSelVectorUnsafe().setToUnfiltered(numDocs);
+        table.append(vectors);
+    }
 };
 
 ScoreFTInsertState::ScoreFTInsertState()
     : docsVector{LogicalType::INTERNAL_ID()}, scoreVector{LogicalType::DOUBLE()} {
-    auto state = DataChunkState::getSingleValueDataChunkState();
+    auto state = std::make_shared<DataChunkState>();
     docsVector.state = state;
     scoreVector.state = state;
     vectors.push_back(&docsVector);
     vectors.push_back(&scoreVector);
 }
 
+struct QFTSSharedState : public GDSFuncSharedState {
+    common::table_id_t outputTableID;
+
+    QFTSSharedState(std::shared_ptr<processor::FactorizedTable> fTable,
+        std::unique_ptr<graph::Graph> graph, common::table_id_t outputTableID)
+        : GDSFuncSharedState{std::move(fTable), std::move(graph)}, outputTableID{outputTableID} {}
+
+    // Returns nullptr if every matching document is part of the result.
+    virtual TopKDocs* claimLocalTopK() { return nullptr; }
+
+    virtual void finalizeResult() { factorizedTablePool.mergeLocalTables(); }
+};
+
 // This sharedState is only used when the user sets the top parameter.
 struct QFTSTopKSharedState : public QFTSSharedState {
-    struct PriorityQueueComp {
-        bool operator()(const DocScore& left, const DocScore& right) {
-            return left.score > right.score;
-        }
-    };
-    std::priority_queue<DocScore, std::vector<DocScore>, PriorityQueueComp> minHeap;
     std::mutex mtx;
     uint64_t topK = UINT64_MAX;
+    std::vector<std::unique_ptr<TopKDocs>> localTopKs;
 
     QFTSTopKSharedState(std::shared_ptr<processor::FactorizedTable> fTable,
         std::unique_ptr<graph::Graph> graph, common::table_id_t outputTableID)
         : QFTSSharedState{std::move(fTable), std::move(graph), outputTableID} {}
 
-    void setTopK(uint64_t topK_) { topK = topK_; }
+    void setTopK(uint64_t topK_) {
+        topK = topK_;
+        localTopKs.clear();
+    }
 
-    void addDocScore(std::vector<ValueVector*> /*vectors*/,
-        processor::FactorizedTable& /*localTable*/, DocScore docScore) override {
+    TopKDocs* claimLocalTopK() override {
         std::lock_guard guard{mtx};
-        if (minHeap.size() < topK) {
-            minHeap.push(docScore);
-        } else if (docScore.score > minHeap.top().score) {
-            minHeap.pop();
-            minHeap.push(docScore);
-        }
+        localTopKs.push_back(std::make_unique<TopKDocs>(topK));
+        return localTopKs.back().get();
     }
 
     void finalizeResult() override {
+        TopKDocs result{topK};
+        for (auto& localTopK : localTopKs) {
+            while (!localTopK->empty()) {
+                result.add(localTopK->popWorst());
+            }
+        }
+        localTopKs.clear();
         ScoreFTInsertState insertState;
         auto globalTable = factorizedTablePool.getGlobalTable();
-        while (!minHeap.empty()) {
-            auto& docScore = minHeap.top();
-            insertState.docsVector.setValue(0, nodeID_t{(offset_t)docScore.offset, outputTableID});
-            insertState.scoreVector.setValue(0, docScore.score);
-            globalTable->append(insertState.vectors);
-            minHeap.pop();
+        sel_t numDocs = 0;
+        while (!result.empty()) {
+            const auto doc = result.popWorst();
+            insertState.set(numDocs++, nodeID_t{doc.offset, outputTableID}, doc.score);
+            if (numDocs == DEFAULT_VECTOR_CAPACITY || result.empty()) {
+                insertState.append(*globalTable, numDocs);
+                numDocs = 0;
+            }
         }
     }
 };
 
-// A dictionary term the query matched. A wildcard can match many dictionary terms, and one
-// dictionary term can match several query terms ("foo" matches both "foo" and "fo*").
-struct MatchedTerm {
-    uint64_t df = 0;
-    std::vector<uint32_t> queryTermIdxs;
-};
-using matched_terms_t = std::unordered_map<offset_t, MatchedTerm>;
-
-struct ScoreData {
-    const MatchedTerm* term;
-    uint64_t tf;
-
-    ScoreData(const MatchedTerm* term, uint64_t tf) : term{term}, tf{tf} {}
-};
-
-struct ScoreInfo {
-    std::vector<ScoreData> scoreData;
-
-    void addEdge(const MatchedTerm* term, uint64_t tf) { scoreData.emplace_back(term, tf); }
-};
-
-struct QFTSEdgeCompute final : EdgeCompute {
-    node_id_map_t<ScoreInfo>& scores;
-    const matched_terms_t& terms;
-    // The scores map is shared by reference between copies of this edge compute (one per
-    // worker thread in a parallel frontier task), so all mutations must be serialized.
-    std::shared_ptr<std::mutex> scoresMutex;
-
-    QFTSEdgeCompute(node_id_map_t<ScoreInfo>& scores, const matched_terms_t& terms)
-        : scores{scores}, terms{terms}, scoresMutex{std::make_shared<std::mutex>()} {}
-
-    QFTSEdgeCompute(node_id_map_t<ScoreInfo>& scores, const matched_terms_t& terms,
-        std::shared_ptr<std::mutex> scoresMutex)
-        : scores{scores}, terms{terms}, scoresMutex{std::move(scoresMutex)} {}
-
-    std::vector<nodeID_t> edgeCompute(nodeID_t boundNodeID, graph::NbrScanState::Chunk& resultChunk,
-        bool) override {
-        DASSERT(terms.contains(boundNodeID.offset));
-        const auto& term = terms.at(boundNodeID.offset);
-        std::vector<nodeID_t> activeNodes;
-        resultChunk.forEach([&](auto neighbors, auto propertyVectors, auto i) {
-            auto docNodeID = neighbors[i];
-            std::lock_guard guard{*scoresMutex};
-            if (!scores.contains(docNodeID)) {
-                scores.emplace(docNodeID, ScoreInfo{});
-            }
-            auto tf = propertyVectors[0]->template getValue<uint64_t>(i);
-            scores.at(docNodeID).addEdge(&term, tf);
-            activeNodes.push_back(docNodeID);
-        });
-        return activeNodes;
+// A radix sort, because a common term appears in a large part of all documents.
+static void sortByDoc(std::vector<Posting>& postings) {
+    constexpr uint32_t BITS_PER_PASS = 11;
+    constexpr uint64_t NUM_BUCKETS = 1ull << BITS_PER_PASS;
+    offset_t maxOffset = 0;
+    auto sorted = true;
+    for (auto& posting : postings) {
+        sorted &= posting.docOffset >= maxOffset;
+        maxOffset = std::max(maxOffset, posting.docOffset);
     }
-
-    std::unique_ptr<EdgeCompute> copy() override {
-        return std::make_unique<QFTSEdgeCompute>(scores, terms, scoresMutex);
-    }
-};
-
-class QFTSOutputWriter {
-public:
-    QFTSOutputWriter(const node_id_map_t<ScoreInfo>& scores, MemoryManager* mm,
-        const QueryFTSBindData& bindData, uint64_t numQueryTerms, QFTSSharedState& sharedState);
-
-    void write(processor::FactorizedTable& scoreFT, nodeID_t docNodeID, uint64_t len,
-        int64_t docsID);
-
-    std::unique_ptr<QFTSOutputWriter> copy() {
-        return std::make_unique<QFTSOutputWriter>(scores, mm, bindData, numQueryTerms, sharedState);
-    }
-
-private:
-    const node_id_map_t<ScoreInfo>& scores;
-    MemoryManager* mm;
-    const QueryFTSBindData& bindData;
-    uint64_t numQueryTerms;
-    QFTSSharedState& sharedState;
-    ScoreFTInsertState scoreFtInsertState;
-    std::vector<bool> coveredQueryTerms;
-};
-
-QFTSOutputWriter::QFTSOutputWriter(const node_id_map_t<ScoreInfo>& scores, MemoryManager* mm,
-    const QueryFTSBindData& bindData, uint64_t numQueryTerms, QFTSSharedState& sharedState)
-    : scores{scores}, mm{mm}, bindData{bindData}, numQueryTerms{numQueryTerms},
-      sharedState{sharedState}, scoreFtInsertState{}, coveredQueryTerms(numQueryTerms) {}
-
-void QFTSOutputWriter::write(processor::FactorizedTable& scoreFT, nodeID_t docNodeID, uint64_t len,
-    int64_t docsID) {
-    auto& qFTSOptionalParams = bindData.optionalParams->constCast<QueryFTSOptionalParams>();
-    auto k = qFTSOptionalParams.k.getParamVal();
-    auto b = qFTSOptionalParams.b.getParamVal();
-
-    if (!scores.contains(docNodeID)) {
+    if (sorted) {
         return;
     }
-    const auto& scoreInfo = scores.at(docNodeID);
-    double score = 0;
-    // A conjunctive query needs every query term matched by one of the doc's terms.
-    if (bindData.optionalParams->constCast<QueryFTSOptionalParams>().conjunctive.getParamVal()) {
-        std::fill(coveredQueryTerms.begin(), coveredQueryTerms.end(), false);
-        for (auto& scoreData : scoreInfo.scoreData) {
-            for (auto idx : scoreData.term->queryTermIdxs) {
-                coveredQueryTerms[idx] = true;
-            }
+    std::vector<Posting> buffer(postings.size());
+    for (auto shift = 0u; shift < 64 && (maxOffset >> shift) != 0; shift += BITS_PER_PASS) {
+        std::array<uint64_t, NUM_BUCKETS> positions{};
+        for (auto& posting : postings) {
+            positions[(posting.docOffset >> shift) % NUM_BUCKETS]++;
         }
-        if (std::find(coveredQueryTerms.begin(), coveredQueryTerms.end(), false) !=
-            coveredQueryTerms.end()) {
-            return;
+        std::exclusive_scan(positions.begin(), positions.end(), positions.begin(), uint64_t{0});
+        for (auto& posting : postings) {
+            buffer[positions[(posting.docOffset >> shift) % NUM_BUCKETS]++] = posting;
         }
+        postings.swap(buffer);
     }
-    auto auxInfo = bindData.auxInfo;
-    for (auto& scoreData : scoreInfo.scoreData) {
-        auto numDocs = bindData.numDocs;
-        auto avgDocLen = bindData.avgDocLen;
-        auto df = scoreData.term->df;
-        auto tf = scoreData.tf;
-        score += log10((numDocs - df + 0.5) / (df + 0.5) + 1) *
-                 ((tf * (k + 1) / (tf + k * (1 - b + b * (len / avgDocLen)))));
-    }
-    sharedState.addDocScore(scoreFtInsertState.vectors, scoreFT, {(uint64_t)docsID, score});
 }
 
+// A document that matches a query except for its phrases, which are not checked yet.
+struct PhraseCandidate {
+    // The score is an upper bound.
+    DocScore doc;
+    offset_t docOffset;
+    uint64_t len;
+};
+
+struct PhraseCandidates {
+    std::mutex mtx;
+    std::vector<PhraseCandidate> candidates;
+};
+
+// A query in the boolean syntax and what scoring it needs.
+struct BooleanScoring {
+    const BooleanSearch& search;
+    FTSIndex& index;
+    main::ClientContext& context;
+    // Of the terms of the search. A prefix counts as one term, whatever it expands to.
+    std::vector<double> idfs;
+    // Set if the phrases are checked later, best documents first.
+    PhraseCandidates* phraseCandidates;
+};
+
+// Scores the documents of an offset range.
 class QFTSVertexCompute final : public VertexCompute {
 public:
-    QFTSVertexCompute(MemoryManager* mm, GDSFuncSharedState* sharedState,
-        std::unique_ptr<QFTSOutputWriter> writer)
-        : mm{mm}, sharedState{sharedState}, writer{std::move(writer)} {
-        localFT = sharedState->factorizedTablePool.claimLocalTable(mm);
-    }
+    QFTSVertexCompute(MemoryManager* mm, QFTSSharedState& sharedState, const Postings& postings,
+        const QueryFTSBindData& bindData, uint64_t numQueryTerms,
+        catalog::TableCatalogEntry* docsEntry, const BooleanScoring* boolean);
 
-    ~QFTSVertexCompute() override { sharedState->factorizedTablePool.returnLocalTable(localFT); }
+    ~QFTSVertexCompute() override { sharedState.factorizedTablePool.returnLocalTable(localFT); }
 
-    void vertexCompute(const graph::VertexScanState::Chunk& chunk) override {
-        auto docLens = chunk.getProperties<uint64_t>(0);
-        auto docIDs = chunk.getProperties<int64_t>(1);
-        for (auto i = 0u; i < chunk.getNodeIDs().size(); i++) {
-            writer->write(*localFT, chunk.getNodeIDs()[i], docLens[i], docIDs[i]);
-        }
-    }
+    void vertexCompute(offset_t beginOffset, offset_t endOffset, table_id_t) override;
 
     std::unique_ptr<VertexCompute> copy() override {
-        return std::make_unique<QFTSVertexCompute>(mm, sharedState, writer->copy());
+        return std::make_unique<QFTSVertexCompute>(mm, sharedState, postings, bindData,
+            numQueryTerms, docsEntry, boolean);
     }
+
+    // The final score of a document, with its phrases checked.
+    std::optional<double> getScore(const PhraseCandidate& candidate);
+
+private:
+    using posting_iterator_t = std::vector<Posting>::const_iterator;
+
+    void scoreDocs(const graph::VertexScanState::Chunk& chunk, posting_iterator_t& posting,
+        posting_iterator_t end);
+    bool matchesAllQueryTerms(posting_iterator_t begin, posting_iterator_t end);
+    double getScore(posting_iterator_t begin, posting_iterator_t end, uint64_t len) const;
+    std::optional<double> getBooleanScore(posting_iterator_t begin, posting_iterator_t end,
+        uint64_t len, const SearchClause::phrase_matches_t& phraseMatches);
+    double getTermScore(double idf, uint64_t tf, uint64_t len) const;
 
 private:
     MemoryManager* mm;
-    GDSFuncSharedState* sharedState;
+    QFTSSharedState& sharedState;
+    const Postings& postings;
+    const QueryFTSBindData& bindData;
+    uint64_t numQueryTerms;
+    catalog::TableCatalogEntry* docsEntry;
+    const BooleanScoring* boolean;
+    std::vector<uint64_t> termFrequencies;
+    std::vector<std::optional<double>> termScores;
+    std::unique_ptr<PhraseMatcher> phraseMatcher;
+    double k;
+    double b;
+    bool conjunctive;
+    std::vector<double> idfs;
+    std::vector<bool> coveredQueryTerms;
+    std::unique_ptr<graph::VertexScanState> scanState;
     processor::FactorizedTable* localFT;
-    std::unique_ptr<QFTSOutputWriter> writer;
+    TopKDocs* localTopK;
+    ScoreFTInsertState insertState;
 };
 
-using VCQueryTerm = std::variant<std::string, std::unique_ptr<RE2>>;
+static constexpr char DOC_LEN_PROP_NAME[] = "len";
+static constexpr char DOC_ID_PROP_NAME[] = "docID";
+
+static double getIDF(uint64_t df, uint64_t numDocs) {
+    return log10((numDocs - df + 0.5) / (df + 0.5) + 1);
+}
+
+QFTSVertexCompute::QFTSVertexCompute(MemoryManager* mm, QFTSSharedState& sharedState,
+    const Postings& postings, const QueryFTSBindData& bindData, uint64_t numQueryTerms,
+    catalog::TableCatalogEntry* docsEntry, const BooleanScoring* boolean)
+    : mm{mm}, sharedState{sharedState}, postings{postings}, bindData{bindData},
+      numQueryTerms{numQueryTerms}, docsEntry{docsEntry}, boolean{boolean},
+      coveredQueryTerms(numQueryTerms), scanState{sharedState.graph->prepareVertexScan(docsEntry,
+                                            {DOC_LEN_PROP_NAME, DOC_ID_PROP_NAME})},
+      localFT{sharedState.factorizedTablePool.claimLocalTable(mm)},
+      localTopK{sharedState.claimLocalTopK()} {
+    auto& params = bindData.optionalParams->constCast<QueryFTSOptionalParams>();
+    k = params.k.getParamVal();
+    b = params.b.getParamVal();
+    conjunctive = params.conjunctive.getParamVal();
+    if (boolean) {
+        termFrequencies.resize(boolean->search.terms.size());
+        termScores.resize(boolean->search.terms.size());
+        if (!boolean->search.phrases.empty()) {
+            phraseMatcher = std::make_unique<PhraseMatcher>(boolean->context, boolean->index,
+                bindData.auxInfo.config, boolean->search.phrases);
+        }
+        return;
+    }
+    for (auto term : postings.terms) {
+        idfs.push_back(getIDF(term->df, bindData.numDocs));
+    }
+}
+
+static auto findDoc(std::vector<Posting>::const_iterator begin,
+    std::vector<Posting>::const_iterator end, offset_t docOffset) {
+    return std::lower_bound(begin, end, docOffset,
+        [](const Posting& posting, offset_t offset) { return posting.docOffset < offset; });
+}
+
+void QFTSVertexCompute::vertexCompute(offset_t beginOffset, offset_t endOffset, table_id_t) {
+    auto posting = findDoc(postings.postings.begin(), postings.postings.end(), beginOffset);
+    const auto rangeEnd = findDoc(posting, postings.postings.end(), endOffset);
+    while (posting != rangeEnd) {
+        // One scan reads the documents that are at most a vector apart.
+        const auto scanBegin = posting->docOffset;
+        const auto scanEnd = findDoc(posting, rangeEnd, scanBegin + DEFAULT_VECTOR_CAPACITY);
+        for (auto chunk : sharedState.graph->scanVertices(scanBegin,
+                 std::prev(scanEnd)->docOffset + 1, *scanState)) {
+            scoreDocs(chunk, posting, scanEnd);
+        }
+        posting = scanEnd;
+    }
+}
+
+void QFTSVertexCompute::scoreDocs(const graph::VertexScanState::Chunk& chunk,
+    posting_iterator_t& posting, posting_iterator_t end) {
+    const auto nodeIDs = chunk.getNodeIDs();
+    const auto docLens = chunk.getProperties<uint64_t>(0);
+    const auto docIDs = chunk.getProperties<int64_t>(1);
+    sel_t numScoredDocs = 0;
+    std::vector<PhraseCandidate> candidates;
+    for (auto i = 0u; i < nodeIDs.size() && posting != end; i++) {
+        while (posting != end && posting->docOffset < nodeIDs[i].offset) {
+            ++posting;
+        }
+        const auto docBegin = posting;
+        while (posting != end && posting->docOffset == nodeIDs[i].offset) {
+            ++posting;
+        }
+        if (docBegin == posting) {
+            continue;
+        }
+        const auto offset = static_cast<offset_t>(docIDs[i]);
+        double score = 0;
+        if (boolean) {
+            const auto checkLater = boolean->phraseCandidates != nullptr;
+            if (phraseMatcher) {
+                phraseMatcher->setDoc(offset);
+            }
+            const auto booleanScore = getBooleanScore(docBegin, posting, docLens[i],
+                [&](uint32_t phraseIdx, bool isWanted) {
+                    return checkLater ? isWanted : phraseMatcher->matches(phraseIdx);
+                });
+            if (!booleanScore) {
+                continue;
+            }
+            score = *booleanScore;
+            if (checkLater) {
+                candidates.push_back({{offset, score}, nodeIDs[i].offset, docLens[i]});
+                continue;
+            }
+        } else {
+            if (conjunctive && !matchesAllQueryTerms(docBegin, posting)) {
+                continue;
+            }
+            score = getScore(docBegin, posting, docLens[i]);
+        }
+        if (localTopK) {
+            localTopK->add({offset, score});
+        } else {
+            insertState.set(numScoredDocs++, nodeID_t{offset, sharedState.outputTableID}, score);
+        }
+    }
+    if (numScoredDocs > 0) {
+        insertState.append(*localFT, numScoredDocs);
+    }
+    if (!candidates.empty()) {
+        std::lock_guard guard{boolean->phraseCandidates->mtx};
+        auto& shared = boolean->phraseCandidates->candidates;
+        shared.insert(shared.end(), candidates.begin(), candidates.end());
+    }
+}
+
+std::optional<double> QFTSVertexCompute::getScore(const PhraseCandidate& candidate) {
+    const auto begin =
+        findDoc(postings.postings.begin(), postings.postings.end(), candidate.docOffset);
+    const auto end = findDoc(begin, postings.postings.end(), candidate.docOffset + 1);
+    phraseMatcher->setDoc(candidate.doc.offset);
+    return getBooleanScore(begin, end, candidate.len,
+        [&](uint32_t phraseIdx, bool) { return phraseMatcher->matches(phraseIdx); });
+}
+
+double QFTSVertexCompute::getTermScore(double idf, uint64_t tf, uint64_t len) const {
+    const auto lenNorm = k * (1 - b + b * (len / bindData.avgDocLen));
+    return idf * (tf * (k + 1) / (tf + lenNorm));
+}
+
+std::optional<double> QFTSVertexCompute::getBooleanScore(posting_iterator_t begin,
+    posting_iterator_t end, uint64_t len, const SearchClause::phrase_matches_t& phraseMatches) {
+    std::fill(termFrequencies.begin(), termFrequencies.end(), 0);
+    for (auto posting = begin; posting != end; ++posting) {
+        for (auto idx : postings.terms[posting->termIdx]->queryTermIdxs) {
+            termFrequencies[idx] += posting->tf;
+        }
+    }
+    for (auto i = 0u; i < termFrequencies.size(); i++) {
+        termScores[i] = termFrequencies[i] == 0 ?
+                            std::nullopt :
+                            std::optional{getTermScore(boolean->idfs[i], termFrequencies[i], len)};
+    }
+    return boolean->search.root.getScore(termScores, phraseMatches);
+}
+
+// A conjunctive query needs every query term matched by one of the doc's terms.
+bool QFTSVertexCompute::matchesAllQueryTerms(posting_iterator_t begin, posting_iterator_t end) {
+    std::fill(coveredQueryTerms.begin(), coveredQueryTerms.end(), false);
+    for (auto posting = begin; posting != end; ++posting) {
+        for (auto idx : postings.terms[posting->termIdx]->queryTermIdxs) {
+            coveredQueryTerms[idx] = true;
+        }
+    }
+    return std::find(coveredQueryTerms.begin(), coveredQueryTerms.end(), false) ==
+           coveredQueryTerms.end();
+}
+
+double QFTSVertexCompute::getScore(posting_iterator_t begin, posting_iterator_t end,
+    uint64_t len) const {
+    double score = 0;
+    const auto lenNorm = k * (1 - b + b * (len / bindData.avgDocLen));
+    for (auto posting = begin; posting != end; ++posting) {
+        score += idfs[posting->termIdx] * ((posting->tf * (k + 1) / (posting->tf + lenNorm)));
+    }
+    return score;
+}
+
 class MatchTermsVertexCompute final : public VertexCompute {
 public:
-    explicit MatchTermsVertexCompute(matched_terms_t& resTerms,
-        std::vector<VCQueryTerm>& queryTerms,
+    MatchTermsVertexCompute(matched_terms_t& resTerms, std::vector<VCQueryTerm>& queryTerms,
+        const FTSConfig& config,
         std::shared_ptr<std::mutex> resTermsMutex = std::make_shared<std::mutex>())
-        : resTerms{resTerms}, queryTerms{queryTerms}, resTermsMutex{std::move(resTermsMutex)} {}
+        : resTerms{resTerms}, queryTerms{queryTerms}, config{config},
+          resTermsMutex{std::move(resTermsMutex)} {
+        for (auto& queryTerm : queryTerms) {
+            ranges.push_back(getRange(queryTerm));
+        }
+    }
+    MatchTermsVertexCompute(const MatchTermsVertexCompute& other) = default;
+
     void vertexCompute(const graph::VertexScanState::Chunk& chunk) override {
         auto terms = chunk.getProperties<string_t>(0);
         auto dfs = chunk.getProperties<uint64_t>(1);
         auto nodeIds = chunk.getNodeIDs();
         for (auto idx = 0u; idx < queryTerms.size(); idx++) {
-            auto& queryTerm = queryTerms[idx];
-            // queryTerm.index() is 0 for string, 1 for unique_ptr<RE2>
             for (auto i = 0u; i < chunk.size(); ++i) {
-                const auto matches =
-                    queryTerm.index() == 0 ?
-                        std::get<0>(queryTerm) == terms[i].getAsString() :
-                        RE2::FullMatch(terms[i].getAsString(), *std::get<1>(queryTerm));
-                if (matches) {
+                if (matches(idx, terms[i].getAsStringView())) {
                     std::lock_guard guard{*resTermsMutex};
                     auto& matchedTerm = resTerms[nodeIds[i].offset];
                     matchedTerm.df = dfs[i];
@@ -295,24 +464,111 @@ public:
         }
     }
     std::unique_ptr<VertexCompute> copy() override {
-        return std::make_unique<MatchTermsVertexCompute>(resTerms, queryTerms, resTermsMutex);
+        return std::make_unique<MatchTermsVertexCompute>(*this);
+    }
+
+private:
+    // Every term that matches lies between min and max.
+    struct TermRange {
+        std::string min;
+        std::string max;
+    };
+
+    static std::optional<TermRange> getRange(const VCQueryTerm& queryTerm) {
+        static constexpr int MAX_BOUND_LENGTH = 16;
+        TermRange range;
+        if (queryTerm.index() != 1 ||
+            !std::get<1>(queryTerm)->PossibleMatchRange(&range.min, &range.max, MAX_BOUND_LENGTH)) {
+            return std::nullopt;
+        }
+        return range;
+    }
+
+    bool matches(idx_t idx, std::string_view term) const {
+        auto& queryTerm = queryTerms[idx];
+        if (auto exact = std::get_if<std::string>(&queryTerm)) {
+            return *exact == term;
+        }
+        // Patterns and typos are about words as written.
+        if (config.isStem(term)) {
+            return false;
+        }
+        if (auto fuzzy = std::get_if<FuzzyTerm>(&queryTerm)) {
+            return EditDistance::get(fuzzy->text, EditDistance::decode(term), fuzzy->maxDistance) <=
+                   fuzzy->maxDistance;
+        }
+        auto& range = ranges[idx];
+        if (range && (term < range->min || term > range->max)) {
+            return false;
+        }
+        return RE2::FullMatch(term, *std::get<1>(queryTerm));
     }
 
 private:
     matched_terms_t& resTerms;
     std::vector<VCQueryTerm>& queryTerms;
+    const FTSConfig& config;
+    std::vector<std::optional<TermRange>> ranges;
     std::shared_ptr<std::mutex> resTermsMutex;
 };
 
 static constexpr char SCORE_PROP_NAME[] = "score";
 static constexpr char DOC_FREQUENCY_PROP_NAME[] = "df";
 static constexpr char TERM_FREQUENCY_PROP_NAME[] = "tf";
-static constexpr char DOC_LEN_PROP_NAME[] = "len";
-static constexpr char DOC_ID_PROP_NAME[] = "docID";
+static std::string wildcardToRegex(const std::string& wildcard) {
+    std::string regex;
+    for (auto start = 0u; start < wildcard.size();) {
+        if (wildcard[start] == '*') {
+            regex += ".*";
+            start++;
+        } else if (wildcard[start] == '?') {
+            regex += ".";
+            start++;
+        } else {
+            auto end = std::min(wildcard.find_first_of("*?", start), wildcard.size());
+            regex += RE2::QuoteMeta(wildcard.substr(start, end - start));
+            start = end;
+        }
+    }
+    return regex;
+}
 
-static matched_terms_t getMatchedTerms(main::ClientContext& context,
+static std::vector<VCQueryTerm> getPlainTerms(const std::vector<std::string>& queryTerms) {
+    std::vector<VCQueryTerm> result;
+    for (auto& queryTerm : queryTerms) {
+        if (FTSUtils::hasWildcardPattern(queryTerm)) {
+            result.emplace_back(std::make_unique<RE2>(wildcardToRegex(queryTerm)));
+        } else {
+            result.emplace_back(queryTerm);
+        }
+    }
+    return result;
+}
+
+std::vector<VCQueryTerm> getBooleanTerms(const std::vector<SearchTerm>& terms) {
+    std::vector<VCQueryTerm> result;
+    for (auto& term : terms) {
+        if (term.type == SearchTerm::Type::EXACT) {
+            result.emplace_back(term.text);
+            continue;
+        }
+        if (term.type == SearchTerm::Type::FUZZY) {
+            result.emplace_back(FuzzyTerm{EditDistance::decode(term.text), term.maxDistance});
+            continue;
+        }
+        auto regex = "(?s)" + RE2::QuoteMeta(term.text) + ".*";
+        if (!term.stem.empty() && !term.stem.starts_with(term.text)) {
+            regex += "|" + RE2::QuoteMeta(term.stem);
+        }
+        result.emplace_back(std::make_unique<RE2>(regex));
+    }
+    return result;
+}
+
+matched_terms_t getMatchedTerms(main::ClientContext& context,
     processor::ExecutionContext* executionContext, graph::Graph* graph,
-    catalog::TableCatalogEntry* termsEntry, std::vector<std::string>& queryTerms) {
+    catalog::TableCatalogEntry* termsEntry, const FTSConfig& config,
+    std::vector<VCQueryTerm> queryTerms) {
     auto storageManager = StorageManager::Get(context);
     auto tableID = termsEntry->getTableID();
     auto& termsNodeTable = storageManager->getTable(tableID)->cast<NodeTable>();
@@ -332,28 +588,15 @@ static matched_terms_t getMatchedTerms(main::ClientContext& context,
     nodeTableScanState.setToTable(transaction::Transaction::Get(context), &termsNodeTable,
         {dfColumnID}, {});
     matched_terms_t matchedTerms;
-    std::vector<VCQueryTerm> vcQueryTerms;
-    vcQueryTerms.reserve(queryTerms.size());
-    bool hasWildcardQueryTerm = false;
-    for (auto& queryTerm : queryTerms) {
-        bool checkWc = FTSUtils::hasWildcardPattern(queryTerm);
-        if (checkWc) {
-            RE2::GlobalReplace(&queryTerm, "\\*", ".*");
-            RE2::GlobalReplace(&queryTerm, "\\?", ".");
-            hasWildcardQueryTerm = true;
-            vcQueryTerms.emplace_back(std::in_place_type<std::unique_ptr<RE2>>,
-                std::make_unique<RE2>(queryTerm));
-        } else {
-            vcQueryTerms.emplace_back(std::in_place_type<std::string>, queryTerm);
-        }
-    }
-    if (hasWildcardQueryTerm) {
-        auto matchVc = MatchTermsVertexCompute{matchedTerms, vcQueryTerms};
+    const auto hasPattern = std::any_of(queryTerms.begin(), queryTerms.end(),
+        [](auto& queryTerm) { return queryTerm.index() != 0; });
+    if (hasPattern) {
+        auto matchVc = MatchTermsVertexCompute{matchedTerms, queryTerms, config};
         GDSUtils::runVertexCompute(executionContext, GDSDensityState::DENSE, graph, matchVc,
             termsEntry, std::vector<std::string>{"term", DOC_FREQUENCY_PROP_NAME});
     } else {
         for (auto idx = 0u; idx < queryTerms.size(); idx++) {
-            termsVector.setValue(0, queryTerms[idx]);
+            termsVector.setValue(0, std::get<0>(queryTerms[idx]));
             offset_t offset = 0;
             if (!termsNodeTable.lookupPK(tx, &termsVector, 0 /* vectorPos */, offset)) {
                 continue;
@@ -376,23 +619,112 @@ static std::vector<std::string> getUniqueTerms(std::vector<std::string> terms) {
     return terms;
 }
 
-// A size is considered as sparse if it is smaller than 0.1% of table size of less than 1000.
-static constexpr double SPARSE_PERCENTAGE = 0.001;
-static constexpr uint64_t MIN_SPARSE_SIZE = 1000;
-static uint64_t getSparseFrontierSize(uint64_t numRows) {
-    uint64_t size = numRows * SPARSE_PERCENTAGE;
-    if (size < MIN_SPARSE_SIZE) {
-        return MIN_SPARSE_SIZE;
+Postings getPostings(main::ClientContext& context, graph::Graph& graph, table_id_t termsTableID,
+    const matched_terms_t& matchedTerms) {
+    Postings result;
+    const auto relInfos = graph.getRelInfos(termsTableID);
+    DASSERT(relInfos.size() == 1);
+    const auto& relInfo = relInfos[0];
+    auto scanState = graph.prepareRelScan(*relInfo.relGroupEntry, relInfo.relTableID,
+        relInfo.dstTableID, {TERM_FREQUENCY_PROP_NAME});
+    for (auto& [offset, term] : matchedTerms) {
+        if (context.interrupted()) {
+            throw InterruptException{};
+        }
+        const auto termIdx = static_cast<uint32_t>(result.terms.size());
+        result.terms.push_back(&term);
+        for (auto chunk : graph.scanFwd(nodeID_t{offset, termsTableID}, *scanState)) {
+            chunk.forEach([&](auto docs, auto properties, auto i) {
+                // A document is far too small to contain a term 2^32 times.
+                const auto tf = properties[0]->template getValue<uint64_t>(i);
+                result.postings.push_back({docs[i].offset, termIdx, static_cast<uint32_t>(tf)});
+            });
+        }
     }
-    return size;
+    sortByDoc(result.postings);
+    return result;
 }
 
-static void initFrontier(FrontierPair& frontierPair, table_id_t termsTableID,
-    const matched_terms_t& matchedTerms) {
-    frontierPair.pinNextFrontier(termsTableID);
-    for (auto& [offset, _] : matchedTerms) {
-        frontierPair.addNodeToNextFrontier(offset);
+static std::vector<double> getBooleanIDFs(const Postings& postings, uint64_t numTerms,
+    uint64_t numDocs) {
+    std::vector<uint64_t> dfs(numTerms, 0);
+    std::vector<offset_t> lastDocs(numTerms, INVALID_OFFSET);
+    for (auto& posting : postings.postings) {
+        for (auto idx : postings.terms[posting.termIdx]->queryTermIdxs) {
+            dfs[idx] += lastDocs[idx] != posting.docOffset;
+            lastDocs[idx] = posting.docOffset;
+        }
     }
+    std::vector<double> idfs;
+    for (auto df : dfs) {
+        idfs.push_back(getIDF(df, numDocs));
+    }
+    return idfs;
+}
+
+// Scoring this many postings takes well under a millisecond, so fewer are scored on this thread.
+static constexpr uint64_t MIN_NUM_POSTINGS_FOR_PARALLEL_SCORING = 20000;
+
+// Reading the text of a document is slow, so it stops at the first candidate that cannot be among
+// the best documents even if its phrases match.
+static void addBestCandidates(main::ClientContext& context, QFTSVertexCompute& vc, TopKDocs& topK,
+    std::vector<PhraseCandidate>& candidates) {
+    auto isWorse = [](const PhraseCandidate& left, const PhraseCandidate& right) {
+        return TopKDocs::IsBetter{}(right.doc, left.doc);
+    };
+    std::make_heap(candidates.begin(), candidates.end(), isWorse);
+    while (!candidates.empty() && topK.canAdd(candidates.front().doc)) {
+        if (context.interrupted()) {
+            throw InterruptException{};
+        }
+        std::pop_heap(candidates.begin(), candidates.end(), isWorse);
+        if (const auto score = vc.getScore(candidates.back())) {
+            topK.add({candidates.back().doc.offset, *score});
+        }
+        candidates.pop_back();
+    }
+}
+
+static void scoreMatchedDocs(processor::ExecutionContext* context, QFTSSharedState& sharedState,
+    const Postings& postings, const QueryFTSBindData& bindData, uint64_t numQueryTerms,
+    catalog::TableCatalogEntry* docsEntry, const BooleanScoring* boolean) {
+    auto clientContext = context->clientContext;
+    QFTSVertexCompute vc{MemoryManager::Get(*clientContext), sharedState, postings, bindData,
+        numQueryTerms, docsEntry, boolean};
+    offset_t numScoredDocs = 0;
+    if (postings.postings.size() >= MIN_NUM_POSTINGS_FOR_PARALLEL_SCORING) {
+        GDSUtils::runVertexCompute(context, GDSDensityState::DENSE, sharedState.graph.get(), vc,
+            docsEntry, {} /* propertiesToScan */);
+        numScoredDocs = sharedState.graph->getMaxOffset(
+            transaction::Transaction::Get(*clientContext), docsEntry->getTableID());
+    }
+    // Documents this transaction added have offsets far above the number of documents.
+    vc.vertexCompute(numScoredDocs, INVALID_OFFSET, docsEntry->getTableID());
+    if (boolean && boolean->phraseCandidates) {
+        addBestCandidates(*clientContext, vc, *sharedState.claimLocalTopK(),
+            boolean->phraseCandidates->candidates);
+    }
+}
+
+static void runBooleanQuery(processor::ExecutionContext* context, QFTSSharedState& sharedState,
+    const QueryFTSBindData& bindData, catalog::TableCatalogEntry* termsEntry,
+    catalog::TableCatalogEntry* docsEntry) {
+    auto& clientContext = *context->clientContext;
+    auto& params = bindData.optionalParams->constCast<QueryFTSOptionalParams>();
+    auto& index =
+        FTSIndexUtils::getIndex(clientContext, bindData.outputTableID, bindData.indexName);
+    const auto search = BooleanSearch::create(clientContext, index, bindData.auxInfo.config,
+        bindData.getQuery(clientContext), params.conjunctive.getParamVal());
+    auto& graph = *sharedState.graph;
+    const auto matchedTerms = getMatchedTerms(clientContext, context, &graph, termsEntry,
+        bindData.auxInfo.config, getBooleanTerms(search.terms));
+    const auto postings = getPostings(clientContext, graph, termsEntry->getTableID(), matchedTerms);
+    PhraseCandidates phraseCandidates;
+    const BooleanScoring boolean{search, index, clientContext,
+        getBooleanIDFs(postings, search.terms.size(), bindData.numDocs),
+        params.topK.isSet() && !search.phrases.empty() ? &phraseCandidates : nullptr};
+    scoreMatchedDocs(context, sharedState, postings, bindData, search.terms.size(), docsEntry,
+        &boolean);
 }
 
 static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput&) {
@@ -427,7 +759,6 @@ static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput&) {
             sharedState->outputTableID = qFTSBindData.outputTableID;
         }
     }
-    auto transaction = transaction::Transaction::Get(clientContext);
     auto graph = sharedState->graph.get();
     auto graphEntry = graph->getGraphEntry();
     auto qFTSOptionalParams = qFTSBindData.optionalParams->constCast<QueryFTSOptionalParams>();
@@ -435,50 +766,19 @@ static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput&) {
         sharedState->ptrCast<QFTSTopKSharedState>()->setTopK(qFTSOptionalParams.topK.getParamVal());
     }
     auto termsEntry = graphEntry->nodeInfos[0].entry;
-    auto queryTerms = getUniqueTerms(qFTSBindData.getQueryTerms(clientContext));
-    auto matchedTerms =
-        getMatchedTerms(clientContext, input.context, graph, termsEntry, queryTerms);
-    // Do edge compute to extend terms -> docs and save the term frequency and document frequency
-    // for each term-doc pair. The reason why we store the term frequency and document frequency
-    // is that: we need the `len` property from the docs table which is only available during the
-    // vertex compute.
-    auto currentFrontier = DenseFrontier::getUnvisitedFrontier(input.context, graph);
-    auto nextFrontier = DenseFrontier::getUnvisitedFrontier(input.context, graph);
-    auto frontierPair = std::make_unique<DenseSparseDynamicFrontierPair>(std::move(currentFrontier),
-        std::move(nextFrontier));
-    auto termsTableID = termsEntry->getTableID();
-    initFrontier(*frontierPair, termsTableID, matchedTerms);
-    auto storageManager = StorageManager::Get(clientContext);
-    frontierPair->setActiveNodesForNextIter();
-
-    node_id_map_t<ScoreInfo> scores;
-    auto edgeCompute = std::make_unique<QFTSEdgeCompute>(scores, matchedTerms);
-    auto auxiliaryState = std::make_unique<EmptyGDSAuxiliaryState>();
-    auto compState =
-        GDSComputeState(std::move(frontierPair), std::move(edgeCompute), std::move(auxiliaryState));
-    GDSUtils::runFTSEdgeCompute(input.context, compState, graph, ExtendDirection::FWD,
-        {TERM_FREQUENCY_PROP_NAME});
-
-    // Do vertex compute to calculate the score for doc with the length property.
-    auto mm = MemoryManager::Get(clientContext);
-    auto writer = std::make_unique<QFTSOutputWriter>(scores, mm, qFTSBindData, queryTerms.size(),
-        *sharedState);
-    auto vc = std::make_unique<QFTSVertexCompute>(mm, sharedState, std::move(writer));
-    auto vertexPropertiesToScan = std::vector<std::string>{DOC_LEN_PROP_NAME, DOC_ID_PROP_NAME};
     auto docsEntry = graphEntry->nodeInfos[1].entry;
-    auto numDocs = storageManager->getTable(docsEntry->getTableID())->getNumTotalRows(transaction);
-    if (scores.size() < getSparseFrontierSize(numDocs)) {
-        auto vertexScanState = graph->prepareVertexScan(docsEntry, vertexPropertiesToScan);
-        for (auto& [nodeID, scoreInfo] : scores) {
-            for (auto chunk :
-                graph->scanVertices(nodeID.offset, nodeID.offset + 1, *vertexScanState)) {
-                vc->vertexCompute(chunk);
-            }
-        }
-    } else {
-        GDSUtils::runVertexCompute(input.context, GDSDensityState::DENSE, graph, *vc, docsEntry,
-            vertexPropertiesToScan);
+    if (qFTSOptionalParams.syntax.getParamVal() == Syntax::BOOLEAN) {
+        runBooleanQuery(input.context, *sharedState, qFTSBindData, termsEntry, docsEntry);
+        sharedState->finalizeResult();
+        return 0;
     }
+    auto queryTerms = getUniqueTerms(qFTSBindData.getQueryTerms(clientContext));
+    auto matchedTerms = getMatchedTerms(clientContext, input.context, graph, termsEntry,
+        qFTSBindData.auxInfo.config, getPlainTerms(queryTerms));
+    const auto postings =
+        getPostings(clientContext, *graph, termsEntry->getTableID(), matchedTerms);
+    scoreMatchedDocs(input.context, *sharedState, postings, qFTSBindData, queryTerms.size(),
+        docsEntry, nullptr /* boolean */);
     sharedState->finalizeResult();
     return 0;
 }

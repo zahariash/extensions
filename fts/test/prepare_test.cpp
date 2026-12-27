@@ -125,5 +125,38 @@ TEST_F(ApiTest, PrepareFTSTest) {
     ASSERT_EQ(result->getErrorMessage(), "Parameter 3 not found.");
 }
 
+// The bind data and shared state of a prepared statement are reused, so nothing of one query may be
+// left in the next one.
+TEST_F(ApiTest, PrepareBooleanFTSTest) {
+#ifndef __STATIC_LINK_EXTENSION_TEST__
+    ASSERT_TRUE(conn->query(std::format("LOAD EXTENSION '{}'",
+                                TestHelper::appendLbugRootPath(
+                                    "extension/fts/build/libfts.lbug_extension")))
+                    ->isSuccess());
+#endif
+    ASSERT_TRUE(
+        conn->query("CALL CREATE_FTS_INDEX('person', 'personIdx', ['fName'])")->isSuccess());
+    const std::string search = "CALL QUERY_FTS_INDEX('person', 'personIdx', {}, syntax := "
+                               "'boolean', top := 5) RETURN node.ID, score;";
+    const std::string explain = "CALL FTS_EXPLAIN('person', 'personIdx', {}) RETURN *;";
+    for (auto& statement : {search, explain}) {
+        auto prepared = conn->prepare(std::vformat(statement, std::make_format_args("$q")));
+        for (std::string query : {"alice OR bob", "\"alice\"", "alice -alice bob", "car*"}) {
+            auto result = conn->execute(prepared.get(), std::make_pair(std::string("q"), query));
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+            ASSERT_GT(result->getNumTuples(), 0);
+            const auto literal = "'" + query + "'";
+            auto expected = conn->query(std::vformat(statement, std::make_format_args(literal)));
+            auto actualRows = TestHelper::convertResultToString(*result);
+            auto expectedRows = TestHelper::convertResultToString(*expected);
+            sortAndCheckTestResults(actualRows, expectedRows);
+        }
+        auto result =
+            conn->execute(prepared.get(), std::make_pair(std::string("q"), std::string("alice)")));
+        ASSERT_EQ(result->getErrorMessage(),
+            "Binder exception: Invalid full text query at position 6: ')' has no matching '('.");
+    }
+}
+
 } // namespace testing
 } // namespace lbug

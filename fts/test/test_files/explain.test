@@ -1,0 +1,87 @@
+-DATASET CSV empty-db
+
+--
+
+-CASE ExplainQuery
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, title STRING, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, title: 'graph database', body: 'a fast engine'}), (:Doc {id: 2, title: 'database graph', body: 'a slow engine'}), (:Doc {id: 3, title: 'graph theory', body: 'relational database'}), (:Doc {id: 4, title: 'network storage', body: 'running graphs databases'}), (:Doc {id: 5, title: 'gpt-4 in c++', body: 'node.js and the communities'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['title', 'body'], tokenizer := 'unicode');
+---- ok
+# A similar term that is a stem is suggested as a prefix, because searching for it would stem it again.
+-STATEMENT CALL FTS_EXPLAIN('Doc', 'idx', '(grpah OR databse) "graph database" -theory the node.js run*') RETURN *;
+-CHECK_ORDER
+---- 8
+(grpah OR databse) "graph database" -theory the node.js run*|[]|3||[]
+grpah|[grpah]|0||[graph]
+databse|[databs]|0||[databas*]
+"graph database"|[graph,databas]|1||[]
+the|[]|0|ignored: stopword|[]
+node.js|[node,js]|1||[]
+run*|[run*]|1||[]
+theory|[theori]|1|excluded|[]
+-STATEMENT CALL FTS_EXPLAIN('Doc', 'idx', 'graph zzzz', conjunctive := true) RETURN part, documents;
+-CHECK_ORDER
+---- 3
+graph zzzz|0
+graph|4
+zzzz|0
+-STATEMENT CALL FTS_EXPLAIN('Doc', 'idx', 'graph^2') RETURN *;
+---- error
+Binder exception: Invalid full text query at position 6: boosts ('word^2') are not supported. To search for the text, quote it: "graph^2".
+-STATEMENT CALL FTS_EXPLAIN('Doc', 'idx', 'graph', syntax := 'plain') RETURN *;
+---- error
+Binder exception: FTS_EXPLAIN explains queries in the 'boolean' syntax only.
+-STATEMENT CALL FTS_EXPLAIN('Doc', 'nope', 'graph') RETURN *;
+---- error
+Binder exception: Table Doc doesn't have an index with name nope.
+
+-CASE ExplainKeepOriginal
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'run fast'}), (:Doc {id: 2, body: 'running shoes'}), (:Doc {id: 3, body: 'the runs database'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'keep', ['body'], tokenizer := 'unicode', token_chars := '+', keep_original := true);
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'stem', ['body'], tokenizer := 'unicode', token_chars := '+');
+---- ok
+-STATEMENT CREATE (:Doc {id: 4, body: 'running c++ graphs'});
+---- ok
+-STATEMENT CALL FTS_EXPLAIN('Doc', 'keep', 'graphs databsae runnig~1') RETURN *;
+-CHECK_ORDER
+---- 4
+graphs databsae runnig~1|[]|2||[]
+graphs|[graph]|1||[]
+databsae|[databsa]|0||[database]
+runnig~1|[runnig~1]|2||[]
+# A phrase with a typo gets suggestions, too, and a prefix that a stem index cannot find a hint.
+-STATEMENT CALL FTS_EXPLAIN('Doc', 'keep', '"runnig shoes"') RETURN similar;
+-CHECK_ORDER
+---- 2
+[]
+[running]
+-STATEMENT CALL FTS_EXPLAIN('Doc', 'stem', 'runn*') RETURN documents, note;
+-CHECK_ORDER
+---- 2
+0|
+0|this index stores stems; keep_original := true finds all prefixes
+
+# A macro of the user with the name of the function still works.
+-CASE ExplainKeepsUserMacro
+-SKIP_STATIC_LINK
+-STATEMENT CREATE MACRO fts_explain(x) AS x + 1;
+---- ok
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT RETURN fts_explain(1);
+---- 1
+2
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph', syntax := 'boolean') RETURN count(*);
+---- 1
+0

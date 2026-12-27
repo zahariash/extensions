@@ -84,13 +84,23 @@ std::string FTSIndexAuxInfo::toCypher(const catalog::IndexCatalogEntry& indexEnt
     // ignorePatternQuery is not written: CREATE_FTS_INDEX sets it to ignore_pattern when one is
     // given. An explicit default pattern comes back with DEFAULT_VALUE_QUERY, which differs only in
     // '*' and '?', and query normalization never passes those to the regex.
-    if (config.ignorePattern != IgnorePattern::DEFAULT_VALUE) {
+    if (config.ignorePattern != IgnorePattern::getDefault(config.tokenizer)) {
         cypher += std::format(", ignore_pattern := '{}'",
             FTSUtils::escapeCypherString(config.ignorePattern));
     }
     if (config.tokenizer != Tokenizer::DEFAULT_VALUE) {
         cypher +=
             std::format(", tokenizer := '{}'", FTSUtils::escapeCypherString(config.tokenizer));
+    }
+    if (config.stripAccents) {
+        cypher += ", strip_accents := true";
+    }
+    if (config.keepOriginal) {
+        cypher += ", keep_original := true";
+    }
+    if (!config.tokenChars.empty()) {
+        cypher +=
+            std::format(", token_chars := '{}'", FTSUtils::escapeCypherString(config.tokenChars));
     }
     if (config.jiebaDictDir != TokenizerInfo{}.jiebaDictDir) {
         cypher += std::format(", jieba_dict_dir := '{}'",
