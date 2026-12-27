@@ -31,7 +31,7 @@ struct FTSUtils {
 
     static std::vector<std::string> stemTerms(std::vector<std::string> terms,
         const FTSConfig& config, storage::MemoryManager* mm, storage::NodeTable* stopwordsTable,
-        transaction::Transaction* tx, bool isConjunctive, bool isQuery);
+        transaction::Transaction* tx, bool removeStopWords, bool isQuery);
 
     static std::string getDefaultStopWordsTableName() {
         return std::format("default_english_stopwords");
