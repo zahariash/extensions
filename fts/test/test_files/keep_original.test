@@ -1,0 +1,114 @@
+-DATASET CSV empty-db
+
+--
+
+-DEFINE_STATEMENT_BLOCK CREATE_DOCS [
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'run fast'}), (:Doc {id: 2, body: 'running shoes'}), (:Doc {id: 3, body: 'the runs database'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'keep', ['body'], tokenizer := 'unicode', token_chars := '+', keep_original := true);
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'stem', ['body'], tokenizer := 'unicode', token_chars := '+');
+---- ok
+-STATEMENT CREATE (:Doc {id: 4, body: 'running c++ graphs'});
+---- ok
+]
+
+-CASE KeepOriginal
+-LOAD_DYNAMIC_EXTENSION fts
+-INSERT_STATEMENT_BLOCK CREATE_DOCS
+# The plain syntax gives the same scores as without the option.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'running graph the') WITH node.id AS id, score AS keep CALL QUERY_FTS_INDEX('Doc', 'stem', 'running graph the') WHERE node.id = id RETURN count(*), max(abs(keep - score)) < 0.0000001;
+---- 1
+4|True
+# Its wildcards match words as written, and each word once.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', '*ing') RETURN node.id ORDER BY node.id;
+---- 2
+2
+4
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'runn*') RETURN node.id ORDER BY node.id;
+---- 2
+2
+4
+# Deletes and updates remove both forms.
+-STATEMENT MATCH (d:Doc) WHERE d.id = 2 SET d.body = 'walking';
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'runn* walking') RETURN node.id ORDER BY node.id;
+---- 2
+2
+4
+-STATEMENT MATCH (d:Doc) DELETE d;
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', '*') RETURN node.id;
+---- 0
+
+-CASE KeepOriginalStored
+-SKIP_IN_MEM
+-LOAD_DYNAMIC_EXTENSION fts
+-INSERT_STATEMENT_BLOCK CREATE_DOCS
+-RELOADDB
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CALL SHOW_INDEXES() WHERE index_name = 'keep' RETURN index_definition;
+---- 1
+CALL CREATE_FTS_INDEX('Doc', 'keep', ['body'], stemmer := 'english', stopWords := 'default', tokenizer := 'unicode', keep_original := true, token_chars := '+');
+-STATEMENT CREATE (:Doc {id: 5, body: 'runner'});
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'runn*') RETURN node.id ORDER BY node.id;
+---- 3
+2
+4
+5
+-STATEMENT EXPORT DATABASE '${LBUG_EXPORT_DB_DIRECTORY}_fts/keep_original'
+---- ok
+-IMPORT_DATABASE "${LBUG_EXPORT_DB_DIRECTORY}_fts/keep_original"
+-STATEMENT IMPORT DATABASE '${LBUG_EXPORT_DB_DIRECTORY}_fts/keep_original';
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'keep', 'runn*') RETURN node.id ORDER BY node.id;
+---- 3
+2
+4
+5
+
+-CASE KeepOriginalErrors
+-LOAD_DYNAMIC_EXTENSION fts
+-INSERT_STATEMENT_BLOCK CREATE_DOCS
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'x', ['body'], keep_original := true);
+---- error
+Binder exception: keep_original requires tokenizer := 'unicode'.
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'x', ['body'], tokenizer := 'unicode', stemmer := 'none', keep_original := true);
+---- error
+Binder exception: keep_original requires a stemmer. With stemmer := 'none' the index already stores words as written.
+
+# Rows added by COPY, NULLs, several properties, a stopwords table and an empty ignore_pattern.
+-CASE KeepOriginalCopy
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, a STRING, b STRING);
+---- ok
+-STATEMENT CREATE NODE TABLE Stop(sw STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE (:Stop {sw: 'late'});
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, a: 'running late', b: NULL}), (:Doc {id: 2, a: NULL, b: 'runs\nlate zebra'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['a', 'b'], tokenizer := 'unicode', keep_original := true, stopwords := 'Stop', ignore_pattern := '');
+---- ok
+-STATEMENT COPY Doc FROM (UNWIND [1, 2] AS i RETURN i + 2, CASE WHEN i = 1 THEN 'running late' END, CASE WHEN i = 2 THEN 'runs\nlate zebra' END);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'running zebra late') WITH node.id % 2 AS odd, collect(round(score, 6)) AS scores RETURN odd, size(scores), scores[1] = scores[2] ORDER BY odd;
+---- 2
+0|2|True
+1|2|True
+
+# The stored form of the options must not change.
+-CASE ImportStoredOptions
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'running c++'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], stemmer := 'english+unicode', stopWords := 'default', ignore_pattern := '[^\\s\\S]', tokenizer := 'unicode@1;strip_accents;keep_original;token_chars=+');
+---- ok
+-STATEMENT CALL SHOW_INDEXES() WHERE index_name = 'idx' RETURN index_definition;
+---- 1
+CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], stemmer := 'english', stopWords := 'default', tokenizer := 'unicode', strip_accents := true, keep_original := true, token_chars := '+');

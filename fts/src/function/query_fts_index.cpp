@@ -346,10 +346,11 @@ double QFTSVertexCompute::getScore(posting_iterator_t begin, posting_iterator_t 
 using VCQueryTerm = std::variant<std::string, std::unique_ptr<RE2>>;
 class MatchTermsVertexCompute final : public VertexCompute {
 public:
-    explicit MatchTermsVertexCompute(matched_terms_t& resTerms,
-        std::vector<VCQueryTerm>& queryTerms,
+    MatchTermsVertexCompute(matched_terms_t& resTerms, std::vector<VCQueryTerm>& queryTerms,
+        const FTSConfig& config,
         std::shared_ptr<std::mutex> resTermsMutex = std::make_shared<std::mutex>())
-        : resTerms{resTerms}, queryTerms{queryTerms}, resTermsMutex{std::move(resTermsMutex)} {
+        : resTerms{resTerms}, queryTerms{queryTerms}, config{config},
+          resTermsMutex{std::move(resTermsMutex)} {
         for (auto& queryTerm : queryTerms) {
             ranges.push_back(getRange(queryTerm));
         }
@@ -398,6 +399,10 @@ private:
         if (queryTerm.index() == 0) {
             return std::get<0>(queryTerm) == term;
         }
+        // Wildcards are about words as written.
+        if (config.isStem(term)) {
+            return false;
+        }
         auto& range = ranges[idx];
         if (range && (term < range->min || term > range->max)) {
             return false;
@@ -408,6 +413,7 @@ private:
 private:
     matched_terms_t& resTerms;
     std::vector<VCQueryTerm>& queryTerms;
+    const FTSConfig& config;
     std::vector<std::optional<TermRange>> ranges;
     std::shared_ptr<std::mutex> resTermsMutex;
 };
@@ -435,7 +441,8 @@ static std::string wildcardToRegex(const std::string& wildcard) {
 
 static matched_terms_t getMatchedTerms(main::ClientContext& context,
     processor::ExecutionContext* executionContext, graph::Graph* graph,
-    catalog::TableCatalogEntry* termsEntry, std::vector<std::string>& queryTerms) {
+    catalog::TableCatalogEntry* termsEntry, const FTSConfig& config,
+    std::vector<std::string>& queryTerms) {
     auto storageManager = StorageManager::Get(context);
     auto tableID = termsEntry->getTableID();
     auto& termsNodeTable = storageManager->getTable(tableID)->cast<NodeTable>();
@@ -469,7 +476,7 @@ static matched_terms_t getMatchedTerms(main::ClientContext& context,
         }
     }
     if (hasWildcardQueryTerm) {
-        auto matchVc = MatchTermsVertexCompute{matchedTerms, vcQueryTerms};
+        auto matchVc = MatchTermsVertexCompute{matchedTerms, vcQueryTerms, config};
         GDSUtils::runVertexCompute(executionContext, GDSDensityState::DENSE, graph, matchVc,
             termsEntry, std::vector<std::string>{"term", DOC_FREQUENCY_PROP_NAME});
     } else {
@@ -583,8 +590,8 @@ static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput&) {
     }
     auto termsEntry = graphEntry->nodeInfos[0].entry;
     auto queryTerms = getUniqueTerms(qFTSBindData.getQueryTerms(clientContext));
-    auto matchedTerms =
-        getMatchedTerms(clientContext, input.context, graph, termsEntry, queryTerms);
+    auto matchedTerms = getMatchedTerms(clientContext, input.context, graph, termsEntry,
+        qFTSBindData.auxInfo.config, queryTerms);
     const auto postings =
         getPostings(clientContext, *graph, termsEntry->getTableID(), matchedTerms);
     scoreMatchedDocs(input.context, *sharedState, postings, qFTSBindData, queryTerms.size(),

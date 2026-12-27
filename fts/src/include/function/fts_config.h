@@ -68,6 +68,15 @@ struct Tokenizer {
     static std::string getUnsupportedMessage(const std::string& tokenizer);
 };
 
+// Indexes every word as written next to its stem.
+struct KeepOriginal {
+    static constexpr const char* NAME = "keep_original";
+    static constexpr common::LogicalTypeID TYPE = common::LogicalTypeID::BOOL;
+    // Marks stems in the dictionary of such an index. The unicode tokenizer, which the option
+    // requires, never starts a word with it.
+    static constexpr char STEM_PREFIX = '+';
+};
+
 struct StripAccents {
     static constexpr const char* NAME = "strip_accents";
     static constexpr common::LogicalTypeID TYPE = common::LogicalTypeID::BOOL;
@@ -95,6 +104,7 @@ struct CreateFTSConfig {
     std::string ignorePattern = IgnorePattern::DEFAULT_VALUE;
     std::string ignorePatternQuery = IgnorePattern::DEFAULT_VALUE_QUERY;
     TokenizerInfo tokenizerInfo;
+    bool keepOriginal = false;
 
     CreateFTSConfig() = default;
     CreateFTSConfig(main::ClientContext& context, common::table_id_t tableID,
@@ -114,19 +124,27 @@ struct FTSConfig {
     std::string tokenizer = "";
     std::string jiebaDictDir = "";
     std::string tokenChars = "";
+    bool keepOriginal = false;
     bool stripAccents = false;
 
     FTSConfig() = default;
     FTSConfig(std::string stemmer, std::string stopWordsTableName, std::string stopWordsSource,
         std::string ignorePattern, std::string ignorePatternQuery, std::string tokenizer,
-        std::string jiebaDictDir, std::string tokenChars, bool stripAccents)
+        std::string jiebaDictDir, std::string tokenChars, bool keepOriginal, bool stripAccents)
         : stemmer{std::move(stemmer)}, stopWordsTableName{std::move(stopWordsTableName)},
           stopWordsSource{std::move(stopWordsSource)}, ignorePattern{std::move(ignorePattern)},
           ignorePatternQuery{std::move(ignorePatternQuery)}, tokenizer{std::move(tokenizer)},
           jiebaDictDir{std::move(jiebaDictDir)}, tokenChars{std::move(tokenChars)},
-          stripAccents{stripAccents} {}
+          keepOriginal{keepOriginal}, stripAccents{stripAccents} {}
 
     void serialize(common::Serializer& serializer) const;
+
+    bool isStem(std::string_view term) const {
+        return keepOriginal && term.starts_with(KeepOriginal::STEM_PREFIX);
+    }
+    std::string getStemTerm(std::string stem) const {
+        return keepOriginal ? KeepOriginal::STEM_PREFIX + stem : stem;
+    }
 
     static FTSConfig deserialize(common::Deserializer& deserializer);
 };

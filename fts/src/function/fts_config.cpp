@@ -150,11 +150,12 @@ StopWordsTableInfo StopWords::bind(main::ClientContext& context, common::table_i
 // Builds without the unicode tokenizer would index new rows with the simple one. They also drop
 // config fields they don't know when they rewrite the catalog. So the options are stored inside
 // existing fields, and the suffix on the stemmer makes those builds refuse to use the index:
-//   stemmer = "english+unicode", tokenizer = "unicode@1;strip_accents;token_chars=-_"
-// strip_accents is only there if it is set.
-static std::string getStoredUnicodeTokenizer(bool stripAccents) {
-    return std::format("{}@{};{}{}=", UnicodeTokenizer::NAME, UnicodeTokenizer::VERSION,
-        stripAccents ? std::string{StripAccents::NAME} + ";" : "", TokenChars::NAME);
+//   stemmer = "english+unicode", tokenizer = "unicode@1;strip_accents;keep_original;token_chars=-_"
+// strip_accents and keep_original are only there if they are set.
+static std::string getStoredUnicodeTokenizer(bool stripAccents, bool keepOriginal) {
+    return std::format("{}@{};{}{}{}=", UnicodeTokenizer::NAME, UnicodeTokenizer::VERSION,
+        stripAccents ? std::string{StripAccents::NAME} + ";" : "",
+        keepOriginal ? std::string{KeepOriginal::NAME} + ";" : "", TokenChars::NAME);
 }
 
 // Returns nothing for options or a version this build doesn't know.
@@ -164,14 +165,17 @@ static std::optional<FTSConfig> decodeUnicodeOptions(const std::string& stemmer,
         return std::nullopt;
     }
     for (auto stripAccents : {false, true}) {
-        const auto stored = getStoredUnicodeTokenizer(stripAccents);
-        if (tokenizer.starts_with(stored)) {
-            FTSConfig config;
-            config.stemmer = stemmer.substr(0, stemmer.size() - UNICODE_STEMMER_SUFFIX.size());
-            config.tokenizer = UnicodeTokenizer::NAME;
-            config.tokenChars = tokenizer.substr(stored.size());
-            config.stripAccents = stripAccents;
-            return config;
+        for (auto keepOriginal : {false, true}) {
+            const auto stored = getStoredUnicodeTokenizer(stripAccents, keepOriginal);
+            if (tokenizer.starts_with(stored)) {
+                FTSConfig config;
+                config.stemmer = stemmer.substr(0, stemmer.size() - UNICODE_STEMMER_SUFFIX.size());
+                config.tokenizer = UnicodeTokenizer::NAME;
+                config.tokenChars = tokenizer.substr(stored.size());
+                config.keepOriginal = keepOriginal;
+                config.stripAccents = stripAccents;
+                return config;
+            }
         }
     }
     return std::nullopt;
@@ -234,6 +238,9 @@ CreateFTSConfig::CreateFTSConfig(main::ClientContext& context, common::table_id_
         } else if (StripAccents::NAME == lowerCaseName) {
             value.validateType(StripAccents::TYPE);
             tokenizerInfo.stripAccents = value.getValue<bool>();
+        } else if (KeepOriginal::NAME == lowerCaseName) {
+            value.validateType(KeepOriginal::TYPE);
+            keepOriginal = value.getValue<bool>();
         } else if (TokenChars::NAME == lowerCaseName) {
             value.validateType(TokenChars::TYPE);
             tokenizerInfo.tokenChars = value.getValue<std::string>();
@@ -246,6 +253,7 @@ CreateFTSConfig::CreateFTSConfig(main::ClientContext& context, common::table_id_
         stemmer = exported->stemmer;
         tokenizerInfo.tokenizer = exported->tokenizer;
         tokenizerInfo.tokenChars = exported->tokenChars;
+        keepOriginal = exported->keepOriginal;
         tokenizerInfo.stripAccents = exported->stripAccents;
         Stemmer::validate(stemmer);
     }
@@ -260,12 +268,20 @@ CreateFTSConfig::CreateFTSConfig(main::ClientContext& context, common::table_id_
     if (tokenizerInfo.stripAccents && tokenizerInfo.tokenizer != UnicodeTokenizer::NAME) {
         throw common::BinderException{"strip_accents requires tokenizer := 'unicode'."};
     }
+    if (keepOriginal && tokenizerInfo.tokenizer != UnicodeTokenizer::NAME) {
+        throw common::BinderException{"keep_original requires tokenizer := 'unicode'."};
+    }
+    if (keepOriginal && stemmer == "none") {
+        throw common::BinderException{
+            "keep_original requires a stemmer. With stemmer := 'none' the index already stores "
+            "words as written."};
+    }
 }
 
 FTSConfig CreateFTSConfig::getFTSConfig() const {
     return FTSConfig{stemmer, stopWordsTableInfo.tableName, stopWordsTableInfo.stopWords,
         ignorePattern, ignorePatternQuery, tokenizerInfo.tokenizer, tokenizerInfo.jiebaDictDir,
-        tokenizerInfo.tokenChars, tokenizerInfo.stripAccents};
+        tokenizerInfo.tokenChars, keepOriginal, tokenizerInfo.stripAccents};
 }
 
 void FTSConfig::serialize(common::Serializer& serializer) const {
@@ -276,7 +292,7 @@ void FTSConfig::serialize(common::Serializer& serializer) const {
     serializer.serializeValue(ignorePattern);
     serializer.serializeValue(ignorePatternQuery);
     serializer.serializeValue(
-        isUnicode ? getStoredUnicodeTokenizer(stripAccents) + tokenChars : tokenizer);
+        isUnicode ? getStoredUnicodeTokenizer(stripAccents, keepOriginal) + tokenChars : tokenizer);
     serializer.serializeValue(jiebaDictDir);
 }
 
@@ -294,6 +310,7 @@ FTSConfig FTSConfig::deserialize(common::Deserializer& deserializer) {
         config.stemmer = options->stemmer;
         config.tokenizer = options->tokenizer;
         config.tokenChars = options->tokenChars;
+        config.keepOriginal = options->keepOriginal;
         config.stripAccents = options->stripAccents;
     }
     return config;

@@ -95,6 +95,9 @@ std::string FTSIndexAuxInfo::toCypher(const catalog::IndexCatalogEntry& indexEnt
     if (config.stripAccents) {
         cypher += ", strip_accents := true";
     }
+    if (config.keepOriginal) {
+        cypher += ", keep_original := true";
+    }
     if (!config.tokenChars.empty()) {
         cypher +=
             std::format(", token_chars := '{}'", FTSUtils::escapeCypherString(config.tokenChars));

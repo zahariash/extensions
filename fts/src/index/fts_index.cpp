@@ -74,9 +74,11 @@ std::unique_ptr<Index::InsertState> FTSIndex::initInsertState(main::ClientContex
     return std::make_unique<FTSInsertState>(context, internalTableInfo);
 }
 
+// Fills originals if the index keeps the original words next to the terms.
 static std::vector<std::string> getTerms(Transaction* transaction, FTSConfig& config,
     const RE2& ignorePattern, NodeTable* stopWordsTable,
-    const std::vector<ValueVector*>& indexVectors, sel_t selIdx, MemoryManager* mm) {
+    const std::vector<ValueVector*>& indexVectors, sel_t selIdx, MemoryManager* mm,
+    std::vector<std::string>& originals) {
     std::string content;
     std::vector<std::string> terms;
     for (auto indexVector : indexVectors) {
@@ -89,8 +91,13 @@ static std::vector<std::string> getTerms(Transaction* transaction, FTSConfig& co
         content = indexVector->getValue<string_t>(indexPos).getAsString();
         FTSUtils::normalizeQuery(content, ignorePattern);
         auto termsInContent = FTSUtils::tokenizeString(content, config, false /* isQuery */);
+        if (config.keepOriginal) {
+            termsInContent =
+                FTSUtils::removeStopWords(termsInContent, config, mm, stopWordsTable, transaction);
+            originals.insert(originals.end(), termsInContent.begin(), termsInContent.end());
+        }
         termsInContent = FTSUtils::stemTerms(termsInContent, config, mm, stopWordsTable,
-            transaction, true /* isConjunctive */, false /* isQuery */);
+            transaction, !config.keepOriginal /* isConjunctive */, false /* isQuery */);
         // TODO(Ziyi): StringUtils::split() has a bug which doesn't ignore empty parts even
         // ignoreEmptyStringParts is set to true.
         for (auto& term : termsInContent) {
@@ -115,10 +122,14 @@ struct DocInfo {
 DocInfo::DocInfo(Transaction* transaction, FTSConfig& config, const RE2& ignorePattern,
     NodeTable* stopWordsTable, const std::vector<ValueVector*>& indexVectors, sel_t selIdx,
     MemoryManager* mm) {
-    auto terms =
-        getTerms(transaction, config, ignorePattern, stopWordsTable, indexVectors, selIdx, mm);
+    std::vector<std::string> originals;
+    auto terms = getTerms(transaction, config, ignorePattern, stopWordsTable, indexVectors, selIdx,
+        mm, originals);
     for (auto& term : terms) {
         termInfos[term].tf++;
+    }
+    for (auto& original : originals) {
+        termInfos[original].tf++;
     }
     docLen = terms.size();
 }

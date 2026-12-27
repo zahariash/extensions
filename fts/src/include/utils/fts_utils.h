@@ -29,6 +29,10 @@ struct FTSUtils {
     // Escapes backslashes and single quotes for a single-quoted Cypher string literal.
     static std::string escapeCypherString(const std::string& str);
 
+    static std::vector<std::string> removeStopWords(std::vector<std::string> terms,
+        const FTSConfig& config, storage::MemoryManager* mm, storage::NodeTable* stopwordsTable,
+        transaction::Transaction* tx);
+
     static std::vector<std::string> stemTerms(std::vector<std::string> terms,
         const FTSConfig& config, storage::MemoryManager* mm, storage::NodeTable* stopwordsTable,
         transaction::Transaction* tx, bool isConjunctive, bool isQuery);

@@ -304,6 +304,13 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
     auto tableName = ftsBindData->tableName;
     auto tableEntry = catalog::Catalog::Get(context)->getTableCatalogEntry(
         transaction::Transaction::Get(context), tableName);
+    const auto keepOriginal = ftsBindData->createFTSConfig.keepOriginal;
+    const auto stem = std::format("STEM(t1, '{}')",
+        FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.stemmer));
+    const auto returnTerms = keepOriginal ?
+                                 std::format("UNWIND [CONCAT('{}', {}), t1] AS t2 RETURN t2, id1",
+                                     KeepOriginal::STEM_PREFIX, stem) :
+                                 std::format("RETURN {}, id1", stem);
     for (auto& property : ftsBindData->propertyIDs) {
         auto propertyName = tableEntry->getProperty(property).getName();
         query += std::format("COPY {} FROM "
@@ -313,24 +320,27 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
                              "WITH t AS t1, id AS id1 "
                              "WHERE t1 is NOT NULL AND SIZE(t1) > 0 AND "
                              "NOT EXISTS {{MATCH (s:{} {{sw: t1}})}} "
-                             "RETURN STEM(t1, '{}'), id1);",
+                             "{});",
             StringUtils::quoteIdentifier(appearsInfoTableName),
             StringUtils::quoteIdentifier(tableName),
             StringUtils::quoteIdentifier(FTSUtils::getTokenizeMacroName(tableID, indexName)),
             StringUtils::quoteIdentifier(propertyName),
             StringUtils::quoteIdentifier(ftsBindData->createFTSConfig.stopWordsTableInfo.tableName),
-            FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.stemmer));
+            returnTerms);
     }
 
     auto docsTableName = FTSUtils::getDocsTableName(tableID, indexName);
-    // Create the docs table which records the number of words in each document.
+    // Create the docs table which records the number of words in each document. Every word has one
+    // stem, so an index that keeps the original words counts the stems.
     query += std::format("CREATE NODE TABLE {} (docID INT64, len UINT64, primary key(docID));",
         StringUtils::quoteIdentifier(docsTableName));
     query += std::format("COPY {} FROM "
-                         "(MATCH (t:{}) "
+                         "(MATCH (t:{}) {}"
                          "RETURN t.docID, CAST(count(t) AS UINT64)); ",
         StringUtils::quoteIdentifier(docsTableName),
-        StringUtils::quoteIdentifier(appearsInfoTableName));
+        StringUtils::quoteIdentifier(appearsInfoTableName),
+        keepOriginal ? std::format("WHERE t.term STARTS WITH '{}' ", KeepOriginal::STEM_PREFIX) :
+                       "");
 
     auto termsTableName = FTSUtils::getTermsTableName(tableID, indexName);
     // Create the dic table which records all distinct terms and their document frequency.
@@ -383,6 +393,9 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
     }
     if (tokenizerInfo.stripAccents) {
         params += ", strip_accents := true";
+    }
+    if (keepOriginal) {
+        params += ", keep_original := true";
     }
     query += std::format("CALL _CREATE_FTS_INDEX('{}', '{}', {}, {});",
         FTSUtils::escapeCypherString(tableName), FTSUtils::escapeCypherString(indexName),

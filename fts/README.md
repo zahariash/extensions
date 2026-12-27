@@ -19,6 +19,7 @@ CALL DROP_FTS_INDEX('Doc', 'idx');
 | `ignore_pattern` | digits and ASCII punctuation; nothing for `unicode` | all tokenizers | a regular expression for text that is replaced with a space before splitting |
 | `token_chars` | none | `unicode` | punctuation and symbols that join two words |
 | `strip_accents` | `false` | `unicode` | makes "cafe" find "café" |
+| `keep_original` | `false` | `unicode`, with a stemmer | also stores every word as written, see below |
 | `jieba_dict_dir` | bundled dictionary | `jieba` | directory with the jieba dictionary files |
 
 An option that needs another tokenizer is an error, except `jieba_dict_dir`, which other tokenizers ignore.
@@ -42,6 +43,18 @@ With `unicode`:
 - `strip_accents` works before the stemmer, so a word is always found without its accents. In exchange, stemmers of languages with many accents group fewer forms: with `'french'`, about 86% of the other forms of an accented word are still found.
 - Text without spaces between words, such as Chinese or Japanese, stays one word.
 - In versions 0.24.0 and 0.24.1, searching such an index is an error, and so is inserting, updating or deleting indexed text of its table until the index is dropped. An `EXPORT DATABASE` made there can be imported in newer versions.
+
+## Keeping the original words
+
+An index with a stemmer stores "running" only as `run`, so the wildcard `runn*` finds nothing. With `keep_original := true` it also stores the word as written:
+
+```cypher
+CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], tokenizer := 'unicode', keep_original := true);
+```
+
+- **It works only with `tokenizer := 'unicode'`** and a stemmer. With `simple`, `jieba` or `stemmer := 'none'` it is an error. An index without a stemmer already stores words as written.
+- The index gets larger, by about a third for English text.
+- Searches without wildcards give the same scores as without the option.
 
 ## Options of QUERY_FTS_INDEX
 
