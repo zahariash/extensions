@@ -85,3 +85,34 @@ Computers|The hiory*?story*a?b?c of computing
 3
 -STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'zzz* foo', conjunctive := true) RETURN node.id;
 ---- 0
+
+# Only '*' and '?' are special in a wildcard term; every other character matches itself.
+-CASE WildcardWithRegexCharacters
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'c++11'}), (:Doc {id: 2, body: 'cat'}), (:Doc {id: 3, body: 'node.js'}), (:Doc {id: 4, body: 'nodexjs'}), (:Doc {id: 5, body: 'a(b)'}), (:Doc {id: 6, body: 'foo|bar'}), (:Doc {id: 7, body: 'foo'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], stemmer := 'none', ignore_pattern := '\\s+');
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'c++*') RETURN node.id;
+---- 1
+1
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'c+*') RETURN node.id;
+---- 1
+1
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'node.j?') RETURN node.id;
+---- 1
+3
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'a(*') RETURN node.id;
+---- 1
+5
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'foo|b*') RETURN node.id;
+---- 1
+6
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '*o*') RETURN node.id ORDER BY node.id;
+---- 4
+3
+4
+6
+7

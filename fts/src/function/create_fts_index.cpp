@@ -26,6 +26,7 @@
 #include "processor/execution_context.h"
 #include "storage/storage_manager.h"
 #include "utils/fts_utils.h"
+#include "utils/unicode_tokenizer.h"
 #include <format>
 
 namespace lbug {
@@ -268,16 +269,31 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
     // this index's options.
     query += FTSUtils::dropTokenizeMacroQuery(context, tableID, indexName);
     // TOKENIZE(text, tokenizer, extra_param)
+    auto& tokenizerInfo = ftsBindData->createFTSConfig.tokenizerInfo;
     query += std::format(R"(CREATE MACRO {}(query) AS
                             TOKENIZE(lower(regexp_replace(CAST(query as STRING), '{}', ' ', 'g')), '{}', '{}');)",
         StringUtils::quoteIdentifier(FTSUtils::getTokenizeMacroName(tableID, indexName)),
         FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.ignorePattern),
-        FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.tokenizerInfo.tokenizer),
-        FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.tokenizerInfo.jiebaDictDir));
+        FTSUtils::escapeCypherString(tokenizerInfo.stripAccents ?
+                                         UnicodeTokenizer::NAME_WITHOUT_ACCENTS :
+                                         tokenizerInfo.tokenizer),
+        FTSUtils::escapeCypherString(tokenizerInfo.tokenizer == UnicodeTokenizer::NAME ?
+                                         tokenizerInfo.tokenChars :
+                                         tokenizerInfo.jiebaDictDir));
 
     // Create the stop words table if not exists, or the user is not using the default english
     // one.
-    query += createStopWordsTable(context, ftsBindData->createFTSConfig.stopWordsTableInfo);
+    const auto& stopWordsInfo = ftsBindData->createFTSConfig.stopWordsTableInfo;
+    query += createStopWordsTable(context, stopWordsInfo);
+    if (stopWordsInfo.source != StopWordsSource::DEFAULT &&
+        tokenizerInfo.tokenizer == UnicodeTokenizer::NAME) {
+        // Adds the stopwords in the form that words of a document have.
+        query += std::format("MATCH (s:{0}) WITH {1}(s.sw) AS words WHERE SIZE(words) = 1 "
+                             "WITH collect(DISTINCT words[1]) AS stopWords "
+                             "UNWIND stopWords AS w MERGE (:{0} {{sw: w}});",
+            StringUtils::quoteIdentifier(stopWordsInfo.tableName),
+            StringUtils::quoteIdentifier(FTSUtils::getTokenizeMacroName(tableID, indexName)));
+    }
 
     // Create the terms_in_doc table which servers as a temporary table to store the
     // relationship between terms and docs.
@@ -357,10 +373,17 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
         FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.stopWordsTableInfo.stopWords));
     params += std::format("ignore_pattern := '{}', ",
         FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.ignorePattern));
-    params += std::format("tokenizer := '{}', ",
-        FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.tokenizerInfo.tokenizer));
+    params +=
+        std::format("tokenizer := '{}', ", FTSUtils::escapeCypherString(tokenizerInfo.tokenizer));
     params += std::format("jieba_dict_dir := '{}'",
-        FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.tokenizerInfo.jiebaDictDir));
+        FTSUtils::escapeCypherString(tokenizerInfo.jiebaDictDir));
+    if (!tokenizerInfo.tokenChars.empty()) {
+        params += std::format(", token_chars := '{}'",
+            FTSUtils::escapeCypherString(tokenizerInfo.tokenChars));
+    }
+    if (tokenizerInfo.stripAccents) {
+        params += ", strip_accents := true";
+    }
     query += std::format("CALL _CREATE_FTS_INDEX('{}', '{}', {}, {});",
         FTSUtils::escapeCypherString(tableName), FTSUtils::escapeCypherString(indexName),
         properties, params);

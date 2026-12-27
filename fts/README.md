@@ -1,0 +1,56 @@
+# FTS extension
+
+Full text search with BM25 scores over the `STRING` properties of a node table.
+
+```cypher
+LOAD EXTENSION fts;
+CALL CREATE_FTS_INDEX('Doc', 'idx', ['title', 'body'], tokenizer := 'unicode');
+CALL QUERY_FTS_INDEX('Doc', 'idx', 'graph database') RETURN node.id, score ORDER BY score DESC;
+CALL DROP_FTS_INDEX('Doc', 'idx');
+```
+
+## Options of CREATE_FTS_INDEX
+
+| Option | Default | Works with | Description |
+|---|---|---|---|
+| `tokenizer` | `'simple'` | | how text is split into words, see below |
+| `stemmer` | `'english'` | all tokenizers | reduces words to a stem, so that "running" and "runs" match; `'none'` keeps words as written |
+| `stopwords` | English list | all tokenizers | a node table with one `STRING` column, or a file, with words to leave out |
+| `ignore_pattern` | digits and ASCII punctuation; nothing for `unicode` | all tokenizers | a regular expression for text that is replaced with a space before splitting |
+| `token_chars` | none | `unicode` | punctuation and symbols that join two words |
+| `strip_accents` | `false` | `unicode` | makes "cafe" find "café" |
+| `jieba_dict_dir` | bundled dictionary | `jieba` | directory with the jieba dictionary files |
+
+An option that needs another tokenizer is an error, except `jieba_dict_dir`, which other tokenizers ignore.
+
+`CALL SHOW_INDEXES() RETURN *;` shows the options of an index in the column `index_definition`, as the statement that creates it. Options with their default value are left out, except `stemmer` and `stopwords`. The column is empty while the extension is not loaded.
+
+## Tokenizers
+
+| Tokenizer | Splits | Use it for |
+|---|---|---|
+| `simple` | on the space character, after `ignore_pattern` | existing indexes; newlines, tabs and typographic quotes stay inside words, and numbers are removed |
+| `unicode` | into runs of Unicode letters, marks and numbers | text in languages that separate words |
+| `jieba` | with a dictionary | Chinese |
+
+With `unicode`:
+
+- A character in `token_chars` joins the words on both sides: with `'-+'`, "gpt-4" is one word. `+` and `#` can also end a word ("c++").
+- Words are lower-cased. Both Unicode encodings of an accented letter are the same word, and invisible characters such as soft hyphens are ignored.
+- An apostrophe splits a word ("don't" becomes "don" and "t") unless `token_chars` has `'`, which also stands for the typographic one.
+- `strip_accents` changes Latin and Greek letters: "é" becomes "e", and letters with a stroke lose it ("ø" becomes "o"). "æ", "œ", "ß" and the marks of other scripts stay.
+- `strip_accents` works before the stemmer, so a word is always found without its accents. In exchange, stemmers of languages with many accents group fewer forms: with `'french'`, about 86% of the other forms of an accented word are still found.
+- Text without spaces between words, such as Chinese or Japanese, stays one word.
+- In versions 0.24.0 and 0.24.1, searching such an index is an error, and so is inserting, updating or deleting indexed text of its table until the index is dropped. An `EXPORT DATABASE` made there can be imported in newer versions.
+
+## Options of QUERY_FTS_INDEX
+
+| Option | Default | Description |
+|---|---|---|
+| `conjunctive` | `false` | whether a document needs all words instead of one |
+| `top` | all | the number of best documents to return |
+| `k`, `b` | 1.2, 0.75 | BM25 parameters |
+
+`*` and `?` in a word are wildcards.
+
+`top` picks the best documents before a `WHERE` that follows. To filter, leave it out and use `ORDER BY score DESC LIMIT n`.
