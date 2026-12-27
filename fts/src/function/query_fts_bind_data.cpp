@@ -53,6 +53,8 @@ std::vector<std::string> QueryFTSBindData::getQueryTerms(main::ClientContext& co
     FTSUtils::normalizeQuery(queryInStr, config.ignorePatternQuery,
         true /* protectWildcardChars */);
     auto terms = FTSUtils::tokenizeString(queryInStr, config);
+    // Splitting a query that ends in a separator returns an empty term.
+    std::erase(terms, "");
     auto stopWordsTable =
         StorageManager::Get(context)
             ->getTable(catalog::Catalog::Get(context)

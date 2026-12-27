@@ -356,3 +356,15 @@ Documents|documents_index|FTS|[text]|True|CALL CREATE_FTS_INDEX('Documents', 'do
 ---- ok
 -STATEMENT DROP TABLE Documents;
 ---- ok
+
+-CASE SeparatorAtTheEndOfAQuery
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Note(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Note {id: 1, body: 'virus origin'}), (:Note {id: 2, body: 'virus spread'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Note', 'idx', ['body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'virus origin!', conjunctive := true) RETURN node.id;
+---- 1
+1
