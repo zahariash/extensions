@@ -97,3 +97,21 @@ A query that is not supported or can be read in two ways is an error that says w
 - A prefix or a word with typos scores as one word, and a repeated word counts once. With `keep_original`, documents that have a word as written score higher.
 - `?` is not a wildcard, and `*` works only at the end of a word.
 - There is no search in a single property (`title:graph`), and there are no boosts, ranges or regular expressions. Text that looks like one can be searched for in double quotes.
+
+## FTS_EXPLAIN
+
+```cypher
+CALL FTS_EXPLAIN('Doc', 'idx', 'graph AND databse') RETURN *;
+```
+
+Shows how a query in the boolean syntax was read. It takes the same options as `QUERY_FTS_INDEX`; of these, `conjunctive` matters. The first row is the whole query, the others are its words, prefixes and phrases:
+
+| Column | Content |
+|---|---|
+| `part` | the query, or a part of it |
+| `terms` | what is searched for in the index |
+| `documents` | the number of documents that match |
+| `note` | "excluded", or why a part is ignored |
+| `similar` | indexed words similar to one that no document has; they can be used in a query as they are |
+
+If the database has a macro named `FTS_EXPLAIN` when the extension is loaded, the macro is kept and this function is not available.

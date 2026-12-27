@@ -4,6 +4,7 @@
 #include "catalog/fts_index_catalog_entry.h"
 #include "function/create_fts_index.h"
 #include "function/drop_fts_index.h"
+#include "function/fts_explain.h"
 #include "function/query_fts_index.h"
 #include "function/stem.h"
 #include "function/tokenize.h"
@@ -58,6 +59,12 @@ void FtsExtension::load(main::ClientContext* context) {
     ExtensionUtils::addScalarFunc<StemFunction>(db);
     ExtensionUtils::addScalarFunc<TokenizeFunction>(db);
     ExtensionUtils::addTableFunc<QueryFTSFunction>(db);
+    // Older versions don't have this function, so a database can have a macro with its name. The
+    // macro would no longer be found.
+    if (!db.getCatalog()->containsMacro(transaction::Transaction::Get(*context),
+            ExplainFTSFunction::name)) {
+        ExtensionUtils::addTableFunc<ExplainFTSFunction>(db);
+    }
     ExtensionUtils::addStandaloneTableFunc<CreateFTSFunction>(db);
     ExtensionUtils::addInternalStandaloneTableFunc<InternalCreateFTSFunction>(db);
     ExtensionUtils::addStandaloneTableFunc<DropFTSFunction>(db);
