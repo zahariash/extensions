@@ -16,19 +16,21 @@ struct QueryFTSOptionalParams : public function::OptionalParams {
     function::OptionalParam<B> b;
     function::OptionalParam<Conjunctive> conjunctive;
     function::OptionalParam<TopK> topK;
+    function::OptionalParam<Syntax> syntax;
 
     explicit QueryFTSOptionalParams(const binder::expression_vector& optionalParams);
 
     // For copy only.
     QueryFTSOptionalParams(function::OptionalParam<K> k, function::OptionalParam<B> b,
-        function::OptionalParam<Conjunctive> conjunctive, function::OptionalParam<TopK> topK)
+        function::OptionalParam<Conjunctive> conjunctive, function::OptionalParam<TopK> topK,
+        function::OptionalParam<Syntax> syntax)
         : k{std::move(k)}, b{std::move(b)}, conjunctive{std::move(conjunctive)},
-          topK{std::move(topK)} {}
+          topK{std::move(topK)}, syntax{std::move(syntax)} {}
 
     void evaluateParams(main::ClientContext* context) override;
 
     std::unique_ptr<function::OptionalParams> copy() override {
-        return std::make_unique<QueryFTSOptionalParams>(k, b, conjunctive, topK);
+        return std::make_unique<QueryFTSOptionalParams>(k, b, conjunctive, topK, syntax);
     }
 };
 
@@ -78,6 +80,7 @@ struct QueryFTSBindData final : public function::GDSBindData {
     // prepared-plan cache reuses this bind data across executions on the same connection.
     void refreshFromCatalog(main::ClientContext* context);
 
+    std::string getQuery(main::ClientContext& context) const;
     std::vector<std::string> getQueryTerms(main::ClientContext& context) const;
 
     std::unique_ptr<TableFuncBindData> copy() const override {

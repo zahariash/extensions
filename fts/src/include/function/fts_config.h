@@ -169,6 +169,14 @@ struct Conjunctive {
     static constexpr bool DEFAULT_VALUE = false;
 };
 
+struct Syntax {
+    static constexpr const char* NAME = "syntax";
+    static constexpr common::LogicalTypeID TYPE = common::LogicalTypeID::STRING;
+    static constexpr const char* DEFAULT_VALUE = "plain";
+    static constexpr const char* BOOLEAN = "boolean";
+    static void validate(std::string value);
+};
+
 struct TopK {
     static constexpr const char* NAME = "top";
     static constexpr common::LogicalTypeID TYPE = common::LogicalTypeID::UINT64;

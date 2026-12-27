@@ -331,6 +331,14 @@ void B::validate(double value) {
     }
 }
 
+void Syntax::validate(std::string value) {
+    if (value != DEFAULT_VALUE && value != BOOLEAN) {
+        throw common::BinderException{
+            std::format("Unsupported syntax: {}. Supported values: '{}' (default), '{}'.", value,
+                DEFAULT_VALUE, BOOLEAN)};
+    }
+}
+
 void TopK::validate(uint64_t value) {
     if (value == 0) {
         throw common::BinderException{

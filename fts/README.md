@@ -54,7 +54,7 @@ CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], tokenizer := 'unicode', keep_origi
 
 - **It works only with `tokenizer := 'unicode'`** and a stemmer. With `simple`, `jieba` or `stemmer := 'none'` it is an error. An index without a stemmer already stores words as written.
 - The index gets larger, by about a third for English text.
-- Searches without wildcards give the same scores as without the option.
+- Searches without wildcards give the same scores as without the option. The boolean syntax adds to the score of documents that have the word as written.
 
 ## Options of QUERY_FTS_INDEX
 
@@ -63,7 +63,37 @@ CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], tokenizer := 'unicode', keep_origi
 | `conjunctive` | `false` | whether a document needs all words instead of one |
 | `top` | all | the number of best documents to return |
 | `k`, `b` | 1.2, 0.75 | BM25 parameters |
+| `syntax` | `'plain'` | `'boolean'` for the syntax below |
 
-`*` and `?` in a word are wildcards.
+`*` and `?` in a word are wildcards in the plain syntax, which ignores all operators.
 
 `top` picks the best documents before a `WHERE` that follows. To filter, leave it out and use `ORDER BY score DESC LIMIT n`.
+
+## Boolean syntax
+
+```cypher
+CALL QUERY_FTS_INDEX('Doc', 'idx', '+graph -theory', syntax := 'boolean') RETURN node.id, score;
+```
+
+| Query | Finds | Needs |
+|---|---|---|
+| `graph database` | either word, or both with `conjunctive := true` | |
+| `+graph database` | "graph"; "database" adds to the score | |
+| `graph -theory`, `graph AND NOT theory` | "graph" without "theory" | |
+| `(graph OR network) AND storage` | groups; mixing `AND` and `OR` needs parentheses | |
+| `"graph database"` | these words next to each other in one property, compared before stemming | |
+| `data*` | words that start with "data"; at least 2 characters | `keep_original` or `stemmer := 'none'` to find every word |
+| `databse~1`, `databse~2` | words with up to 1 or 2 typos; at least 3 or 6 characters | `keep_original` or `stemmer := 'none'` |
+
+A query that is not supported or can be read in two ways is an error that says where the problem is.
+
+- `AND`, `OR` and `NOT` must be in upper case. Lower-case `and` and `or` are ordinary words; `not` is an error.
+- `+` and `-` must be directly before a word, phrase or parenthesis. Inside a word ("gpt-4") they are not operators.
+- A group has `AND` or `OR` between all its words or none. An excluded word cannot be next to `OR`; `a OR b -c` excludes c from both.
+- Stopwords are left out. Requiring or excluding one, or a phrase of stopwords only, is an error.
+- A word that the tokenizer splits, such as "node.js", needs all its parts.
+- A phrase ignores case and punctuation but includes stopwords. `*` and `~` have no meaning in it.
+- `~` works on one word; swapping two neighboring letters is one typo.
+- A prefix or a word with typos scores as one word, and a repeated word counts once. With `keep_original`, documents that have a word as written score higher.
+- `?` is not a wildcard, and `*` works only at the end of a word.
+- There is no search in a single property (`title:graph`), and there are no boosts, ranges or regular expressions. Text that looks like one can be searched for in double quotes.

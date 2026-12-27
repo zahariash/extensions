@@ -1,5 +1,6 @@
 add_library(lbug_fts_function
         OBJECT
+        boolean_search.cpp
         create_fts_index.cpp
         drop_fts_index.cpp
         fts_config.cpp
