@@ -16,6 +16,7 @@
 #include "re2.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
+#include "utils/unicode_tokenizer.h"
 
 namespace lbug {
 namespace fts_extension {
@@ -126,7 +127,7 @@ std::vector<std::string> FTSUtils::stemTerms(std::vector<std::string> terms,
         }
         return result;
     }
-    StemFunction::validateStemmer(config.stemmer);
+    Stemmer::validate(config.stemmer);
     auto sbStemmer = sb_stemmer_new(reinterpret_cast<const char*>(config.stemmer.c_str()), "UTF_8");
     if (!sbStemmer) {
         // If stemmer creation fails, fall back to returning original terms to avoid crashes.
@@ -198,7 +199,8 @@ std::shared_ptr<const cppjieba::Jieba> FTSUtils::getCachedJieba(const std::strin
     return jieba;
 }
 
-std::vector<std::string> FTSUtils::tokenizeString(std::string& str, const FTSConfig& config) {
+std::vector<std::string> FTSUtils::tokenizeString(std::string& str, const FTSConfig& config,
+    bool isQuery) {
     std::vector<std::string> terms;
     if (config.tokenizer == "jieba") {
         auto jieba = getCachedJieba(config.jiebaDictDir);
@@ -209,6 +211,8 @@ std::vector<std::string> FTSUtils::tokenizeString(std::string& str, const FTSCon
             return std::all_of(term.begin(), term.end(),
                 [](unsigned char c) { return std::isspace(c); });
         });
+    } else if (config.tokenizer == UnicodeTokenizer::NAME) {
+        terms = UnicodeTokenizer::tokenize(str, config.tokenChars, config.stripAccents, isQuery);
     } else {
         terms = StringUtils::split(str, " ", true /* ignoreEmptyStringParts */);
     }

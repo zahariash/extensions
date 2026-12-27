@@ -52,7 +52,7 @@ std::vector<std::string> QueryFTSBindData::getQueryTerms(main::ClientContext& co
     auto config = auxInfo.config;
     FTSUtils::normalizeQuery(queryInStr, config.ignorePatternQuery,
         true /* protectWildcardChars */);
-    auto terms = FTSUtils::tokenizeString(queryInStr, config);
+    auto terms = FTSUtils::tokenizeString(queryInStr, config, true /* isQuery */);
     auto stopWordsTable =
         StorageManager::Get(context)
             ->getTable(catalog::Catalog::Get(context)

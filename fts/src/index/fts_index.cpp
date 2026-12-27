@@ -88,7 +88,7 @@ static std::vector<std::string> getTerms(Transaction* transaction, FTSConfig& co
         }
         content = indexVector->getValue<string_t>(indexPos).getAsString();
         FTSUtils::normalizeQuery(content, ignorePattern);
-        auto termsInContent = FTSUtils::tokenizeString(content, config);
+        auto termsInContent = FTSUtils::tokenizeString(content, config, false /* isQuery */);
         termsInContent = FTSUtils::stemTerms(termsInContent, config, mm, stopWordsTable,
             transaction, true /* isConjunctive */, false /* isQuery */);
         // TODO(Ziyi): StringUtils::split() has a bug which doesn't ignore empty parts even

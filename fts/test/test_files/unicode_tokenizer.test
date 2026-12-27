@@ -1,0 +1,230 @@
+-DATASET CSV empty-db
+
+--
+
+-CASE TokenizeUnicode
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT RETURN TOKENIZE('alpha\nzebra\tmonkey', 'unicode', '');
+---- 1
+[alpha,zebra,monkey]
+-STATEMENT RETURN TOKENIZE('“Zürich” — port… 東京 タワー', 'unicode', '');
+---- 1
+[Zürich,port,東京,タワー]
+-STATEMENT RETURN TOKENIZE('error 404, gpt-4', 'unicode', '');
+---- 1
+[error,404,gpt,4]
+# A token character joins the word characters around it; '+' and '#' can also end a word.
+-STATEMENT RETURN TOKENIZE('gpt-4 -flag end- a--b c++ c++11 c# ++x node.js.', 'unicode', '-+#.');
+---- 1
+[gpt-4,flag,end,a,b,c++,c++,11,c#,x,node.js]
+# A combining mark belongs to the letter before it; one without a letter is not a word.
+-STATEMENT RETURN SIZE(TOKENIZE('cafe\u0301 \u0301 ❤\uFE0F', 'unicode', ''));
+---- 1
+1
+# Both encodings of an accented letter are the same word, and invisible characters don't split words,
+# except the zero-width space.
+-STATEMENT RETURN TOKENIZE('cafe\u0301', 'unicode', '') = TOKENIZE('café', 'unicode', '');
+---- 1
+True
+-STATEMENT RETURN TOKENIZE('co\u00ADoperate می\u200Cخواهم a\u200Bb', 'unicode', '');
+---- 1
+[cooperate,میخواهم,a,b]
+-STATEMENT RETURN TOKENIZE('a-\u00ADb a\u00AD-b c-\u200Bd', 'unicode', '-');
+---- 1
+[a-b,a-b,c,d]
+# An apostrophe also stands for the typographic one.
+-STATEMENT RETURN TOKENIZE('O’Neil O\'Neil ’x’', 'unicode', '\'');
+---- 1
+[O'Neil,O'Neil,x]
+-STATEMENT RETURN TOKENIZE(lower('σίσυφος ΣΊΣΥΦΟΣ'), 'unicode', '');
+---- 1
+[σίσυφοσ,σίσυφοσ]
+-STATEMENT RETURN TOKENIZE(lower('σίσυφος ΣΙΣΥΦΟΣ'), 'unicode_without_accents', '');
+---- 1
+[σισυφοσ,σισυφοσ]
+-STATEMENT RETURN TOKENIZE('crème søster đak ħal x\u0142y ệ й हिन्दी', 'unicode_without_accents', '');
+---- 1
+[creme,soster,dak,hal,xly,e,й,हिन्दी]
+-STATEMENT RETURN TOKENIZE('a', 'unicode', 1);
+---- error
+Binder exception: Argument 3 of TOKENIZE must be a STRING, not INT64.
+# The simple tokenizer ignores it.
+-STATEMENT RETURN TOKENIZE('a b', 'simple', 1);
+---- 1
+[a,b]
+-STATEMENT RETURN TOKENIZE('', 'unicode', '');
+---- 1
+[]
+
+# Rows indexed by the bulk build and rows inserted later are split the same way.
+-CASE UnicodeBulkAndInsert
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'alpha\nzebra “Zürich” c++ gpt-4 404'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], tokenizer := 'unicode', token_chars := '-+');
+---- ok
+-STATEMENT CREATE (:Doc {id: 2, body: 'alpha\nzebra “Zürich” c++ gpt-4 404'});
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'zebra') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'ZÜRICH') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'c++*') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'gpt-*') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '4?4') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'gpt') RETURN node.id;
+---- 0
+-STATEMENT MATCH (d:Doc) WHERE d.id = 1 SET d.body = 'port…';
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'zebra port') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT MATCH (d:Doc) DELETE d;
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '*') RETURN node.id;
+---- 0
+
+# The options survive a reopen and EXPORT/IMPORT DATABASE.
+-CASE UnicodeOptionsKept
+-SKIP_IN_MEM
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'it\'s 404 in c++'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], tokenizer := 'unicode', token_chars := '\'+', stemmer := 'none');
+---- ok
+-RELOADDB
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CALL SHOW_INDEXES() WHERE index_name = 'idx' RETURN index_definition;
+---- 1
+CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], stemmer := 'none', stopWords := 'default', tokenizer := 'unicode', token_chars := '\'+');
+-STATEMENT CREATE (:Doc {id: 2, body: 'c++…'});
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'c++') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT EXPORT DATABASE '${LBUG_EXPORT_DB_DIRECTORY}_fts/unicode_options'
+---- ok
+-IMPORT_DATABASE "${LBUG_EXPORT_DB_DIRECTORY}_fts/unicode_options"
+-STATEMENT IMPORT DATABASE '${LBUG_EXPORT_DB_DIRECTORY}_fts/unicode_options';
+---- ok
+-STATEMENT CREATE (:Doc {id: 3, body: 'c++, 404'});
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'c++') RETURN node.id ORDER BY node.id;
+---- 3
+1
+2
+3
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', '404') RETURN node.id ORDER BY node.id;
+---- 2
+1
+3
+
+-CASE StripAccents
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'Café in Tromsø'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], tokenizer := 'unicode', strip_accents := true);
+---- ok
+-STATEMENT CREATE (:Doc {id: 2, body: 'cafe\u0301 tromso'});
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'cafe') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'CAFÉ trömso*', conjunctive := true) RETURN node.id ORDER BY node.id;
+---- 2
+1
+2
+-STATEMENT CALL SHOW_INDEXES() WHERE index_name = 'idx' RETURN index_definition;
+---- 1
+CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], stemmer := 'english', stopWords := 'default', tokenizer := 'unicode', strip_accents := true);
+-STATEMENT MATCH (d:Doc) DELETE d;
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'x', ['body'], strip_accents := true);
+---- error
+Binder exception: strip_accents requires tokenizer := 'unicode'.
+
+# The stored form of the options must not change. A build without this tokenizer exports it as is.
+-CASE ImportStoredOptions
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'running c++'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], stemmer := 'english+unicode', stopWords := 'default', ignore_pattern := '[^\\s\\S]', tokenizer := 'unicode@1;strip_accents;token_chars=+');
+---- ok
+-STATEMENT CALL SHOW_INDEXES() WHERE index_name = 'idx' RETURN index_definition;
+---- 1
+CALL CREATE_FTS_INDEX('Doc', 'idx', ['body'], stemmer := 'english', stopWords := 'default', tokenizer := 'unicode', strip_accents := true, token_chars := '+');
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'x', ['body'], stemmer := 'english+unicode', tokenizer := 'unicode@2;token_chars=');
+---- error
+Binder exception: This full text search index uses options that this version of the fts extension doesn't know. Use a newer version.
+
+# Rows added by COPY, NULLs, several properties, a stopwords table and an empty ignore_pattern.
+-CASE UnicodeCopy
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, a STRING, b STRING);
+---- ok
+-STATEMENT CREATE NODE TABLE Stop(sw STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE (:Stop {sw: 'late'});
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, a: 'running late', b: NULL}), (:Doc {id: 2, a: NULL, b: 'runs\nlate zebra'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['a', 'b'], tokenizer := 'unicode', stopwords := 'Stop', ignore_pattern := '');
+---- ok
+-STATEMENT COPY Doc FROM (UNWIND [1, 2] AS i RETURN i + 2, CASE WHEN i = 1 THEN 'running late' END, CASE WHEN i = 2 THEN 'runs\nlate zebra' END);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'running zebra late') WITH node.id % 2 AS odd, collect(round(score, 6)) AS scores RETURN odd, size(scores), scores[1] = scores[2] ORDER BY odd;
+---- 2
+0|2|True
+1|2|True
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'late') RETURN node.id;
+---- 0
+
+# Stopwords are compared in the form that words of a document have.
+-CASE UnicodeStopWords
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE NODE TABLE Stop(sw STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE (:Stop {sw: 'été'}), (:Stop {sw: 'cafe\u0301'}), (:Stop {sw: 'THE'}), (:Stop {sw: 'two words'});
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'the Été café two words'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'plain', ['body'], tokenizer := 'unicode', stopwords := 'Stop');
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'stripped', ['body'], tokenizer := 'unicode', strip_accents := true, stopwords := 'Stop');
+---- ok
+-STATEMENT CREATE (:Doc {id: 2, body: 'the Été café two words'});
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'plain', 'the été café') RETURN node.id;
+---- 0
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'stripped', 'the ete cafe') RETURN node.id;
+---- 0
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'stripped', 'words') RETURN node.id ORDER BY node.id;
+---- 2
+1
+2

@@ -70,7 +70,8 @@ struct FTSUtils {
         return std::format("{}_tokenize", getInternalTablePrefix(tableID, indexName));
     }
 
-    static std::vector<std::string> tokenizeString(std::string& str, const FTSConfig& tokenizer);
+    static std::vector<std::string> tokenizeString(std::string& str, const FTSConfig& config,
+        bool isQuery);
 
     // DROP MACRO IF EXISTS throws when the macro is missing, so the statement is only emitted for
     // an existing macro.
