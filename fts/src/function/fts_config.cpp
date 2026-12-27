@@ -1,5 +1,7 @@
 #include "function/fts_config.h"
 
+#include <optional>
+
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/table_catalog_entry.h"
 #include "common/exception/binder.h"
@@ -11,12 +13,23 @@
 #include "re2.h"
 #include "transaction/transaction.h"
 #include "utils/fts_utils.h"
+#include "utils/unicode_tokenizer.h"
 #include <format>
 
 namespace lbug {
 namespace fts_extension {
 
+static constexpr std::string_view UNICODE_STEMMER_SUFFIX = "+unicode";
+
+[[noreturn]] static void throwUnknownOptions() {
+    throw common::BinderException{"This full text search index uses options that this version of "
+                                  "the fts extension doesn't know. Use a newer version."};
+}
+
 void Stemmer::validate(const std::string& stemmer) {
+    if (stemmer.ends_with(UNICODE_STEMMER_SUFFIX)) {
+        throwUnknownOptions();
+    }
     StemFunction::validateStemmer(stemmer);
 }
 
@@ -89,6 +102,10 @@ const std::unordered_set<std::string>& StopWords::getDefaultStopWords() {
     return defaultStopWords;
 };
 
+std::string IgnorePattern::getDefault(const std::string& tokenizer) {
+    return tokenizer == UnicodeTokenizer::NAME ? MATCH_NOTHING : DEFAULT_VALUE;
+}
+
 void IgnorePattern::validate(const std::string& ignorePattern) {
     const RE2 regexPattern(ignorePattern);
     if (!regexPattern.ok()) {
@@ -130,10 +147,68 @@ StopWordsTableInfo StopWords::bind(main::ClientContext& context, common::table_i
     }
 }
 
+// Builds without the unicode tokenizer would index new rows with the simple one. They also drop
+// config fields they don't know when they rewrite the catalog. So the options are stored inside
+// existing fields, and the suffix on the stemmer makes those builds refuse to use the index:
+//   stemmer = "english+unicode", tokenizer = "unicode@1;strip_accents;keep_original;token_chars=-_"
+// strip_accents and keep_original are only there if they are set.
+static std::string getStoredUnicodeTokenizer(bool stripAccents, bool keepOriginal) {
+    return std::format("{}@{};{}{}{}=", UnicodeTokenizer::NAME, UnicodeTokenizer::VERSION,
+        stripAccents ? std::string{StripAccents::NAME} + ";" : "",
+        keepOriginal ? std::string{KeepOriginal::NAME} + ";" : "", TokenChars::NAME);
+}
+
+// Returns nothing for options or a version this build doesn't know.
+static std::optional<FTSConfig> decodeUnicodeOptions(const std::string& stemmer,
+    const std::string& tokenizer) {
+    if (!stemmer.ends_with(UNICODE_STEMMER_SUFFIX)) {
+        return std::nullopt;
+    }
+    for (auto stripAccents : {false, true}) {
+        for (auto keepOriginal : {false, true}) {
+            const auto stored = getStoredUnicodeTokenizer(stripAccents, keepOriginal);
+            if (tokenizer.starts_with(stored)) {
+                FTSConfig config;
+                config.stemmer = stemmer.substr(0, stemmer.size() - UNICODE_STEMMER_SUFFIX.size());
+                config.tokenizer = UnicodeTokenizer::NAME;
+                config.tokenChars = tokenizer.substr(stored.size());
+                config.keepOriginal = keepOriginal;
+                config.stripAccents = stripAccents;
+                return config;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// EXPORT DATABASE of a build without the unicode tokenizer writes the options as they are stored.
+static std::optional<FTSConfig> getOptionsOfOlderExport(
+    const function::optional_params_t& optionalParams) {
+    std::string stemmer;
+    std::string tokenizer;
+    for (auto& [name, value] : optionalParams) {
+        const auto lowerCaseName = common::StringUtils::getLower(name);
+        if (value.getDataType().getLogicalTypeID() != common::LogicalTypeID::STRING) {
+            continue;
+        }
+        if (Stemmer::NAME == lowerCaseName) {
+            stemmer = value.getValue<std::string>();
+        } else if (Tokenizer::NAME == lowerCaseName) {
+            tokenizer = value.getValue<std::string>();
+        }
+    }
+    return decodeUnicodeOptions(stemmer, tokenizer);
+}
+
 CreateFTSConfig::CreateFTSConfig(main::ClientContext& context, common::table_id_t tableID,
     const std::string& indexName, const function::optional_params_t& optionalParams) {
+    auto hasIgnorePattern = false;
+    const auto exported = getOptionsOfOlderExport(optionalParams);
     for (auto& [name, value] : optionalParams) {
         auto lowerCaseName = common::StringUtils::getLower(name);
+        if (exported && (Stemmer::NAME == lowerCaseName || Tokenizer::NAME == lowerCaseName)) {
+            continue;
+        }
         if (Stemmer::NAME == lowerCaseName) {
             value.validateType(Stemmer::TYPE);
             stemmer = common::StringUtils::getLower(value.getValue<std::string>());
@@ -150,6 +225,7 @@ CreateFTSConfig::CreateFTSConfig(main::ClientContext& context, common::table_id_
             // for indexing and for queries.
             ignorePatternQuery = ignorePattern;
             IgnorePattern::validate(ignorePattern);
+            hasIgnorePattern = true;
         } else if (lowerCaseName == "tokenizer") {
             value.validateType(common::LogicalTypeID::STRING);
             tokenizerInfo.tokenizer = common::StringUtils::getLower(value.getValue<std::string>());
@@ -159,24 +235,64 @@ CreateFTSConfig::CreateFTSConfig(main::ClientContext& context, common::table_id_
             // NOTE: dictionary paths are case-sensitive on some filesystems, so the
             // value must be used verbatim (only the parameter *name* is lowercased).
             tokenizerInfo.jiebaDictDir = value.getValue<std::string>();
+        } else if (StripAccents::NAME == lowerCaseName) {
+            value.validateType(StripAccents::TYPE);
+            tokenizerInfo.stripAccents = value.getValue<bool>();
+        } else if (KeepOriginal::NAME == lowerCaseName) {
+            value.validateType(KeepOriginal::TYPE);
+            keepOriginal = value.getValue<bool>();
+        } else if (TokenChars::NAME == lowerCaseName) {
+            value.validateType(TokenChars::TYPE);
+            tokenizerInfo.tokenChars = value.getValue<std::string>();
+            UnicodeTokenizer::validateTokenChars(tokenizerInfo.tokenChars);
         } else {
             throw common::BinderException{"Unrecognized optional parameter: " + name};
         }
+    }
+    if (exported) {
+        stemmer = exported->stemmer;
+        tokenizerInfo.tokenizer = exported->tokenizer;
+        tokenizerInfo.tokenChars = exported->tokenChars;
+        keepOriginal = exported->keepOriginal;
+        tokenizerInfo.stripAccents = exported->stripAccents;
+        Stemmer::validate(stemmer);
+    }
+    if (tokenizerInfo.tokenizer == UnicodeTokenizer::NAME) {
+        if (!hasIgnorePattern || ignorePattern.empty()) {
+            ignorePattern = IgnorePattern::MATCH_NOTHING;
+            ignorePatternQuery = ignorePattern;
+        }
+    } else if (!tokenizerInfo.tokenChars.empty()) {
+        throw common::BinderException{"token_chars requires tokenizer := 'unicode'."};
+    }
+    if (tokenizerInfo.stripAccents && tokenizerInfo.tokenizer != UnicodeTokenizer::NAME) {
+        throw common::BinderException{"strip_accents requires tokenizer := 'unicode'."};
+    }
+    if (keepOriginal && tokenizerInfo.tokenizer != UnicodeTokenizer::NAME) {
+        throw common::BinderException{"keep_original requires tokenizer := 'unicode'."};
+    }
+    if (keepOriginal && stemmer == "none") {
+        throw common::BinderException{
+            "keep_original requires a stemmer. With stemmer := 'none' the index already stores "
+            "words as written."};
     }
 }
 
 FTSConfig CreateFTSConfig::getFTSConfig() const {
     return FTSConfig{stemmer, stopWordsTableInfo.tableName, stopWordsTableInfo.stopWords,
-        ignorePattern, ignorePatternQuery, tokenizerInfo.tokenizer, tokenizerInfo.jiebaDictDir};
+        ignorePattern, ignorePatternQuery, tokenizerInfo.tokenizer, tokenizerInfo.jiebaDictDir,
+        tokenizerInfo.tokenChars, keepOriginal, tokenizerInfo.stripAccents};
 }
 
 void FTSConfig::serialize(common::Serializer& serializer) const {
-    serializer.serializeValue(stemmer);
+    const auto isUnicode = tokenizer == UnicodeTokenizer::NAME;
+    serializer.serializeValue(isUnicode ? stemmer + std::string{UNICODE_STEMMER_SUFFIX} : stemmer);
     serializer.serializeValue(stopWordsTableName);
     serializer.serializeValue(stopWordsSource);
     serializer.serializeValue(ignorePattern);
     serializer.serializeValue(ignorePatternQuery);
-    serializer.serializeValue(tokenizer);
+    serializer.serializeValue(
+        isUnicode ? getStoredUnicodeTokenizer(stripAccents, keepOriginal) + tokenChars : tokenizer);
     serializer.serializeValue(jiebaDictDir);
 }
 
@@ -189,6 +305,14 @@ FTSConfig FTSConfig::deserialize(common::Deserializer& deserializer) {
     deserializer.deserializeValue(config.ignorePatternQuery);
     deserializer.deserializeValue(config.tokenizer);
     deserializer.deserializeValue(config.jiebaDictDir);
+    // Otherwise the suffix stays, so using the index fails.
+    if (const auto options = decodeUnicodeOptions(config.stemmer, config.tokenizer)) {
+        config.stemmer = options->stemmer;
+        config.tokenizer = options->tokenizer;
+        config.tokenChars = options->tokenChars;
+        config.keepOriginal = options->keepOriginal;
+        config.stripAccents = options->stripAccents;
+    }
     return config;
 }
 
@@ -215,12 +339,19 @@ void TopK::validate(uint64_t value) {
 }
 
 void Tokenizer::validate(const std::string& tokenizer) {
-    if (tokenizer == "simple" || tokenizer == "jieba") {
+    if (tokenizer == "simple" || tokenizer == "jieba" || tokenizer == UnicodeTokenizer::NAME) {
         return;
     }
-    throw common::BinderException{
-        "Unsupported tokenizer: " + tokenizer +
-        ".\nSupported tokenizers: 'simple' (default), 'jieba' (advanced Chinese)"};
+    if (tokenizer.starts_with(std::string{UnicodeTokenizer::NAME} + "@")) {
+        throwUnknownOptions();
+    }
+    throw common::BinderException{getUnsupportedMessage(tokenizer)};
+}
+
+std::string Tokenizer::getUnsupportedMessage(const std::string& tokenizer) {
+    return "Unsupported tokenizer: " + tokenizer +
+           ".\nSupported tokenizers: 'simple' (default), 'jieba' (advanced Chinese), "
+           "'unicode' (words of any script that separates them)";
 }
 
 } // namespace fts_extension

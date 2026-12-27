@@ -16,6 +16,7 @@
 #include "re2.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
+#include "utils/unicode_tokenizer.h"
 
 namespace lbug {
 namespace fts_extension {
@@ -106,6 +107,14 @@ bool FTSUtils::hasWildcardPattern(const std::string& term) {
     return false;
 }
 
+std::vector<std::string> FTSUtils::removeStopWords(std::vector<std::string> terms,
+    const FTSConfig& config, MemoryManager* mm, NodeTable* stopwordsTable, Transaction* tx) {
+    StopWordsChecker checker{mm, stopwordsTable, tx,
+        config.stopWordsSource == StopWords::DEFAULT_VALUE};
+    std::erase_if(terms, [&](const std::string& term) { return checker.isStopWord(term); });
+    return terms;
+}
+
 std::vector<std::string> FTSUtils::stemTerms(std::vector<std::string> terms,
     const FTSConfig& config, MemoryManager* mm, NodeTable* stopwordsTable, Transaction* tx,
     bool isConjunctive, bool isQuery) {
@@ -117,16 +126,9 @@ std::vector<std::string> FTSUtils::stemTerms(std::vector<std::string> terms,
         checker.emplace(mm, stopwordsTable, tx, config.stopWordsSource == StopWords::DEFAULT_VALUE);
     }
     if (config.stemmer == "none") {
-        std::vector<std::string> result;
-        for (auto& term : terms) {
-            if (checker->isStopWord(term)) {
-                continue;
-            }
-            result.push_back(term);
-        }
-        return result;
+        return removeStopWords(std::move(terms), config, mm, stopwordsTable, tx);
     }
-    StemFunction::validateStemmer(config.stemmer);
+    Stemmer::validate(config.stemmer);
     auto sbStemmer = sb_stemmer_new(reinterpret_cast<const char*>(config.stemmer.c_str()), "UTF_8");
     if (!sbStemmer) {
         // If stemmer creation fails, fall back to returning original terms to avoid crashes.
@@ -144,10 +146,11 @@ std::vector<std::string> FTSUtils::stemTerms(std::vector<std::string> terms,
         auto stemData = sb_stemmer_stem(sbStemmer, reinterpret_cast<const sb_symbol*>(term.c_str()),
             term.length());
         if (stemData) {
-            result.push_back(std::string(reinterpret_cast<const char*>(stemData)));
+            result.push_back(
+                config.getStemTerm(std::string(reinterpret_cast<const char*>(stemData))));
         } else {
             // If stemming fails for a term, keep the original term.
-            result.push_back(term);
+            result.push_back(config.getStemTerm(term));
         }
     }
     sb_stemmer_delete(sbStemmer);
@@ -198,7 +201,8 @@ std::shared_ptr<const cppjieba::Jieba> FTSUtils::getCachedJieba(const std::strin
     return jieba;
 }
 
-std::vector<std::string> FTSUtils::tokenizeString(std::string& str, const FTSConfig& config) {
+std::vector<std::string> FTSUtils::tokenizeString(std::string& str, const FTSConfig& config,
+    bool isQuery) {
     std::vector<std::string> terms;
     if (config.tokenizer == "jieba") {
         auto jieba = getCachedJieba(config.jiebaDictDir);
@@ -209,6 +213,8 @@ std::vector<std::string> FTSUtils::tokenizeString(std::string& str, const FTSCon
             return std::all_of(term.begin(), term.end(),
                 [](unsigned char c) { return std::isspace(c); });
         });
+    } else if (config.tokenizer == UnicodeTokenizer::NAME) {
+        terms = UnicodeTokenizer::tokenize(str, config.tokenChars, config.stripAccents, isQuery);
     } else {
         terms = StringUtils::split(str, " ", true /* ignoreEmptyStringParts */);
     }

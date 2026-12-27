@@ -51,6 +51,10 @@ struct IgnorePattern {
     // We store a second ignore pattern for queries to not replace on wildcard characters
     static constexpr const char* DEFAULT_VALUE_QUERY =
         "[0-9!@#$%^&()_+={}\\[\\]:;<>,.~\\/\\|'\"`-]+";
+    // The default of the unicode tokenizer, which separates words itself.
+    static constexpr const char* MATCH_NOTHING = "[^\\s\\S]";
+
+    static std::string getDefault(const std::string& tokenizer);
 
     static void validate(const std::string& ignorePattern);
 };
@@ -61,11 +65,33 @@ struct Tokenizer {
     static constexpr const char* DEFAULT_VALUE = "simple";
 
     static void validate(const std::string& tokenizer);
+    static std::string getUnsupportedMessage(const std::string& tokenizer);
+};
+
+// Indexes every word as written next to its stem.
+struct KeepOriginal {
+    static constexpr const char* NAME = "keep_original";
+    static constexpr common::LogicalTypeID TYPE = common::LogicalTypeID::BOOL;
+    // Marks stems in the dictionary of such an index. The unicode tokenizer, which the option
+    // requires, never starts a word with it.
+    static constexpr char STEM_PREFIX = '+';
+};
+
+struct StripAccents {
+    static constexpr const char* NAME = "strip_accents";
+    static constexpr common::LogicalTypeID TYPE = common::LogicalTypeID::BOOL;
+};
+
+struct TokenChars {
+    static constexpr const char* NAME = "token_chars";
+    static constexpr common::LogicalTypeID TYPE = common::LogicalTypeID::STRING;
 };
 
 struct TokenizerInfo {
     std::string tokenizer = Tokenizer::DEFAULT_VALUE;
     std::string jiebaDictDir = std::format("{}/extension/fts/build/dict", LBUG_ROOT_DIRECTORY);
+    std::string tokenChars;
+    bool stripAccents = false;
 
     TokenizerInfo() = default;
 };
@@ -78,6 +104,7 @@ struct CreateFTSConfig {
     std::string ignorePattern = IgnorePattern::DEFAULT_VALUE;
     std::string ignorePatternQuery = IgnorePattern::DEFAULT_VALUE_QUERY;
     TokenizerInfo tokenizerInfo;
+    bool keepOriginal = false;
 
     CreateFTSConfig() = default;
     CreateFTSConfig(main::ClientContext& context, common::table_id_t tableID,
@@ -96,17 +123,28 @@ struct FTSConfig {
     std::string ignorePatternQuery = "";
     std::string tokenizer = "";
     std::string jiebaDictDir = "";
+    std::string tokenChars = "";
+    bool keepOriginal = false;
+    bool stripAccents = false;
 
     FTSConfig() = default;
     FTSConfig(std::string stemmer, std::string stopWordsTableName, std::string stopWordsSource,
         std::string ignorePattern, std::string ignorePatternQuery, std::string tokenizer,
-        std::string jiebaDictDir)
+        std::string jiebaDictDir, std::string tokenChars, bool keepOriginal, bool stripAccents)
         : stemmer{std::move(stemmer)}, stopWordsTableName{std::move(stopWordsTableName)},
           stopWordsSource{std::move(stopWordsSource)}, ignorePattern{std::move(ignorePattern)},
           ignorePatternQuery{std::move(ignorePatternQuery)}, tokenizer{std::move(tokenizer)},
-          jiebaDictDir{std::move(jiebaDictDir)} {}
+          jiebaDictDir{std::move(jiebaDictDir)}, tokenChars{std::move(tokenChars)},
+          keepOriginal{keepOriginal}, stripAccents{stripAccents} {}
 
     void serialize(common::Serializer& serializer) const;
+
+    bool isStem(std::string_view term) const {
+        return keepOriginal && term.starts_with(KeepOriginal::STEM_PREFIX);
+    }
+    std::string getStemTerm(std::string stem) const {
+        return keepOriginal ? KeepOriginal::STEM_PREFIX + stem : stem;
+    }
 
     static FTSConfig deserialize(common::Deserializer& deserializer);
 };

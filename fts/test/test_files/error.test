@@ -206,4 +206,13 @@ Error: "missing ]: [a-z".
 -STATEMENT CALL CREATE_FTS_INDEX('person', 'personIdx', ['fName'], tokenizer := 'french')
 ---- error
 Binder exception: Unsupported tokenizer: french.
-Supported tokenizers: 'simple' (default), 'jieba' (advanced Chinese)
+Supported tokenizers: 'simple' (default), 'jieba' (advanced Chinese), 'unicode' (words of any script that separates them)
+-STATEMENT CALL CREATE_FTS_INDEX('person', 'personIdx', ['fName'], token_chars := '-')
+---- error
+Binder exception: token_chars requires tokenizer := 'unicode'.
+-STATEMENT CALL CREATE_FTS_INDEX('person', 'personIdx', ['fName'], tokenizer := 'unicode', token_chars := '-*')
+---- error
+Binder exception: token_chars accepts punctuation and symbols other than *?"():~^, but got '*'.
+-STATEMENT CALL CREATE_FTS_INDEX('person', 'personIdx', ['fName'], tokenizer := 'unicode', token_chars := 'a')
+---- error
+Binder exception: token_chars accepts punctuation and symbols other than *?"():~^, but got 'a'.

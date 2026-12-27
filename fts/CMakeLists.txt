@@ -21,6 +21,7 @@ target_link_libraries(lbug_${EXTENSION_LIB_NAME}_extension
         PRIVATE
         snowball
         re2
+        utf8proc
         cppjieba)
 
 # Copy Jieba dictionaries next to the built extension so runtime can find a default path
