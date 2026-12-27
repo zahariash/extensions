@@ -128,3 +128,61 @@ Binder exception: Given stopwords: 'S3://lbug-test/test123' is not a node table 
 2
 -STATEMENT CALL QUERY_FTS_INDEX('source_doc', 'contentIdx', 'go') RETURN node.ID;
 ---- 0
+
+# 'whats' has the same stem as the stop word 'what', and it is rarer than 'virus'.
+-CASE StopWordsInTheQuery
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Note(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Note {id: 1, body: 'virus origin'}), (:Note {id: 2, body: 'virus spread'}), (:Note {id: 3, body: 'whats new'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Note', 'idx', ['body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'what is the virus') RETURN node.id, score;
+---- 2
+1|0.188682
+2|0.188682
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'virus') RETURN node.id, score;
+---- 2
+1|0.188682
+2|0.188682
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'what is the virus', conjunctive := true) RETURN node.id;
+---- 2
+1
+2
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'whats') RETURN node.id;
+---- 1
+3
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'what is the vir*') RETURN node.id;
+---- 2
+1
+2
+-LOG OnlyStopWords
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'what is the') RETURN node.id;
+---- 1
+3
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'what is the', conjunctive := true) RETURN node.id;
+---- 0
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'idx', 'what is 9') RETURN node.id;
+---- 1
+3
+-LOG NoStemmer
+-STATEMENT CALL CREATE_FTS_INDEX('Note', 'plain', ['body'], stemmer := 'none');
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'plain', 'what is the virus') RETURN node.id;
+---- 2
+1
+2
+-LOG CustomStopWords
+-STATEMENT CREATE NODE TABLE Words(w STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE (:Words {w: 'spreading'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Note', 'custom', ['body'], stopwords := 'Words');
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'custom', 'spreading origin') RETURN node.id;
+---- 1
+1
+-STATEMENT CALL QUERY_FTS_INDEX('Note', 'custom', 'spreading') RETURN node.id;
+---- 1
+2

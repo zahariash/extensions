@@ -53,6 +53,8 @@ std::vector<std::string> QueryFTSBindData::getQueryTerms(main::ClientContext& co
     FTSUtils::normalizeQuery(queryInStr, config.ignorePatternQuery,
         true /* protectWildcardChars */);
     auto terms = FTSUtils::tokenizeString(queryInStr, config);
+    // Splitting a query that ends in a separator returns an empty term.
+    std::erase(terms, "");
     auto stopWordsTable =
         StorageManager::Get(context)
             ->getTable(catalog::Catalog::Get(context)
@@ -60,10 +62,19 @@ std::vector<std::string> QueryFTSBindData::getQueryTerms(main::ClientContext& co
                                config.stopWordsTableName)
                            ->getTableID())
             ->ptrCast<NodeTable>();
-    return FTSUtils::stemTerms(terms, auxInfo.config, MemoryManager::Get(context), stopWordsTable,
-        transaction::Transaction::Get(context),
-        optionalParams->constCast<QueryFTSOptionalParams>().conjunctive.getParamVal(),
-        true /* isQuery */);
+    const auto stemTerms = [&](bool removeStopWords) {
+        return FTSUtils::stemTerms(terms, config, MemoryManager::Get(context), stopWordsTable,
+            transaction::Transaction::Get(context), removeStopWords, true /* isQuery */);
+    };
+    // The stem of a stop word can also be the stem of a rare word, which would get a high score.
+    auto stems = stemTerms(true /* removeStopWords */);
+    const auto conjunctive =
+        optionalParams->constCast<QueryFTSOptionalParams>().conjunctive.getParamVal();
+    if (stems.empty() && !conjunctive) {
+        // A search for "changes" still finds "changed", although "changes" is a stop word.
+        return stemTerms(false /* removeStopWords */);
+    }
+    return stems;
 }
 
 void QueryFTSBindData::refreshFromCatalog(main::ClientContext* context) {

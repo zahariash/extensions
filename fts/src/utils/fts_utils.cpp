@@ -108,12 +108,12 @@ bool FTSUtils::hasWildcardPattern(const std::string& term) {
 
 std::vector<std::string> FTSUtils::stemTerms(std::vector<std::string> terms,
     const FTSConfig& config, MemoryManager* mm, NodeTable* stopwordsTable, Transaction* tx,
-    bool isConjunctive, bool isQuery) {
-    if (config.stemmer == "none" && !isConjunctive) {
+    bool removeStopWords, bool isQuery) {
+    if (config.stemmer == "none" && !removeStopWords) {
         return terms;
     }
     std::optional<StopWordsChecker> checker;
-    if (isConjunctive) {
+    if (removeStopWords) {
         checker.emplace(mm, stopwordsTable, tx, config.stopWordsSource == StopWords::DEFAULT_VALUE);
     }
     if (config.stemmer == "none") {
