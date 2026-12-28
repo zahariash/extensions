@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-24.04-arm, macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     defaults:
@@ -43,11 +43,12 @@ jobs:
           for t in test bench; do c++ -std=gnu++20 -O3 -DNDEBUG $INC extension/ci-tmp/kernel_$t.cpp extension/vector/src/index/float_distance.cpp extension/ci-tmp/stub.cpp $(find build/release -name 'libsimsimd.a') -o kernel_$t; ./kernel_$t; done; ./kernel_bench
       - name: Build tests
         run: cmake --build build/release --target e2e_test vector_prepare_test
-      - name: Library path for Windows
+      - name: Test programs on Windows
         if: runner.os == 'Windows'
         run: |
-          # A program looks for DLLs in its own directory first.
-          for d in $(find build/release -name '*.exe' -exec dirname {} \; | sort -u); do find build/release -name '*.dll' -exec cp -n {} "$d" \; ; done
+          # CMake puts them next to the DLL of the engine.
+          mkdir -p build/release/test/runner
+          cp build/release/src/*.exe build/release/src/*.dll build/release/test/runner/
           ldd build/release/test/runner/e2e_test.exe | grep -i 'not found' || true
       - name: Vector tests
         if: always()
@@ -55,7 +56,7 @@ jobs:
         run: ./build/release/test/runner/e2e_test --gtest_filter="*"
       - name: Vector parameter tests
         if: always()
-        run: $(find build/release/extension -name 'vector_prepare_test*' -type f | grep -E 'test(\.exe)?$' | head -1)
+        run: $(find build/release/extension build/release/test/runner -name 'vector_prepare_test*' -type f | grep -E 'test(\.exe)?$' | head -1)
       - name: FTS tests
         if: always()
         env: { E2E_TEST_FILES_DIRECTORY: extension/fts/test/test_files }
