@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest]
+        os: [ubuntu-24.04-arm, macos-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     defaults:
@@ -17,7 +17,7 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-        with: { repository: LadybugDB/ladybug, ref: 9329c3b76ecfdc3cf25fb4433c8cd36540c9b6dd, fetch-depth: 1 }
+        with: { repository: LadybugDB/ladybug, ref: 6dacef83c43dff8629d173f2462b7735c863b729, fetch-depth: 1 }
       - uses: actions/checkout@v4
         with: { path: extension, fetch-depth: 1 }
       - uses: actions/checkout@v4
@@ -46,8 +46,9 @@ jobs:
       - name: Library path for Windows
         if: runner.os == 'Windows'
         run: |
-          find build/release -name '*.dll' | head -20
-          for d in $(find build/release -name '*.dll' -exec dirname {} \; | sort -u); do cygpath -w "$PWD/$d" >> "$GITHUB_PATH"; done
+          # A program looks for DLLs in its own directory first.
+          for d in $(find build/release -name '*.exe' -exec dirname {} \; | sort -u); do find build/release -name '*.dll' -exec cp -n {} "$d" \; ; done
+          ldd build/release/test/runner/e2e_test.exe | grep -i 'not found' || true
       - name: Vector tests
         if: always()
         env: { E2E_TEST_FILES_DIRECTORY: extension/vector/test/test_files }
