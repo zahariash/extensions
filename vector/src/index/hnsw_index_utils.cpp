@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "binder/binder.h"
@@ -434,6 +435,44 @@ metric_func_t HNSWIndexUtils::getQuantizedCachedMetricsFunction(MetricType metri
         };
     }
     throw common::RuntimeException("Quantized cached metric function requires SQ8 or SQ16.");
+}
+
+double HNSWIndexUtils::getMinExactDistance(MetricType metric, double quantizedDistance,
+    const QuantizedEmbeddingView& left, const QuantizedEmbeddingView& right, uint64_t dimension) {
+    // Allows for the rounding of the float arithmetic in both distances. The norm of a quantized
+    // vector is a float sum over the dimensions, so its error grows with their number.
+    const auto tolerance = 1e-5 + dimension * std::numeric_limits<float>::epsilon();
+    // Quantizing moves each coordinate by at most half a step, so a vector by at most this many
+    // steps.
+    const auto maxSteps = std::sqrt(static_cast<double>(dimension)) / 2;
+    if (metric == MetricType::Cosine) {
+        // The scale is 1 / norm in steps. The angle between two vectors differs from the angle
+        // between their quantized forms by at most the angles by which quantizing turned them.
+        const auto leftError = maxSteps * left.scale;
+        const auto rightError = maxSteps * right.scale;
+        if (left.scale == 0.0f || right.scale == 0.0f || leftError >= 1.0 || rightError >= 1.0) {
+            return 0.0;
+        }
+        const auto angle = std::acos(std::clamp(1.0 - quantizedDistance + tolerance, -1.0, 1.0)) -
+                           std::asin(leftError) - std::asin(rightError);
+        return angle <= 0.0 ? 0.0 : 1.0 - std::cos(angle) - tolerance;
+    }
+    const auto leftScale = static_cast<double>(left.scale);
+    const auto rightScale = static_cast<double>(right.scale);
+    const auto squaredNorms =
+        leftScale * leftScale * left.normSq + rightScale * rightScale * right.normSq;
+    // The quantized distance is not reliable if the squares in it leave the range of a float.
+    if (std::min(leftScale, rightScale) < 1e-15 || squaredNorms > 1e37) {
+        return 0.0;
+    }
+    const auto squaredDistance =
+        metric == MetricType::L2 ? quantizedDistance * quantizedDistance : quantizedDistance;
+    const auto distance = std::sqrt(std::max(0.0, squaredDistance - tolerance * squaredNorms)) -
+                          maxSteps * (leftScale + rightScale);
+    if (distance <= 0.0) {
+        return 0.0;
+    }
+    return (metric == MetricType::L2 ? distance : distance * distance) * (1.0 - tolerance);
 }
 
 uint64_t HNSWIndexUtils::getQuantizedEmbeddingPayloadOffset(QuantizationType quantization) {

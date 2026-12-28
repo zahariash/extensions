@@ -490,7 +490,8 @@ private:
 
     void initSearchCandidates(const EmbeddingHandle& queryVector, HNSWSearchState& searchState,
         min_node_priority_queue_t& candidates, max_node_priority_queue_t& results) const;
-    void exactRerankResults(const EmbeddingHandle& exactQueryVector, HNSWSearchState& searchState,
+    void exactRerankResults(const EmbeddingHandle& queryVector,
+        const EmbeddingHandle& exactQueryVector, HNSWSearchState& searchState,
         std::vector<NodeWithDistance>& result) const;
     void markQuantizedEmbeddingsCacheDirty(transaction::Transaction* transaction) const;
 
